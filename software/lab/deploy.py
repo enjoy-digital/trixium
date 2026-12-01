@@ -80,6 +80,10 @@ MODELS = {
     "1p7b": ("1.7b", "785 6722 315 9625 374", "12095 11 323 279 6722 315 17689 374 24081",    64,  1200), # " Paris, and the capital of Spain is Madrid"
     "8b"  : ("8b",   "785 6722 315 9625 374", "12095 13 576 6722 315 9625 374 12095 13 576",  32,  1200), # " Paris. The capital of France is Paris. The"
     "27b" : ("27b",  "760 6511 314 9338 369", "11751 13 198 760 6511 314 9564 369",            4,  7000), # " Paris.\nThe capital of Germany is" (PrismML's llama.cpp fork, CUDA, greedy)
+    # Ternary-Bonsai-2.5 27B (the weights retrained: its own continuation). "Once upon a time" ->
+    # ", in a small town nestled between rolling hills and a gentle" (PrismML's llama.cpp fork,
+    # CUDA, greedy; "The capital of France is" ends after " Paris.").
+    "27b2p5": ("27b-2.5", "12162 5028 264 854", "11 303 264 2526 6092 85624 1881 19484",       8,  3000),
     "2b"  : ("2b",   "760 6511 314 9338 369", "11751 13 198 760 6511 314 9338 369",            64,  1200), # " Paris.\nThe capital of France is" (Ternary-Bonsai-2-2B, model/golden.py, greedy)
     "4b"  : ("4b",   "760 6511 314 9338 369", "11751 13 198 760 6511 314 279 3516 4042",       32,  1800), # " Paris.\nThe capital of the United States is" (Ternary-Bonsai-2-4B, model/golden.py, greedy)
 }
@@ -293,12 +297,11 @@ def build_firmware(remote, out):
 
 def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, approval=None,
     serializer_baseline="v8", bench=None):
-    if board == "fk33" and model == "27b":
-        raise DeployError("the 27B does not fit the FK33's 8 GB HBM")
     if board == "ypcb" and model == "27b":
         raise DeployError("the 27B does not fit the YPCB-00338's 4 GB DDR3 (nor its units)")
-    if board == "fk33" and model in ("2b", "4b"):
-        raise DeployError("the FK33 bitstream has no hybrid-model units")
+    if board == "fk33" and model in ("2b", "4b", "27b"):
+        raise DeployError("the FK33 runs the Ternary-Bonsai-2.5 27B on its --hybrid build (--model 27b2p5), "
+            "the 1.7B and 8B on the default one")
     tok, prompt, want, bench_n, timeout = MODELS[model]
     bench_n  = bench_n if bench is None else bench
     conf     = board_config(board)
@@ -324,7 +327,17 @@ def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, app
         image = f"{stem}-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '8')}{msuffix}-ypcb.img"
         if model in ("2b", "4b") and soc_constant(soc_h, "TRIXIUM_DNSTREAM_LANES") is None:
             raise DeployError(f"{name} has no hybrid-model units (build trixium_ypcb.py --hybrid)")
+    elif board == "fk33" and model == "27b2p5":
+        # trixium_fk33.py --hybrid: 5-trit codes, no int16 embedding table (trixium convert
+        # --board fk33-hybrid).
+        if soc_constant(soc_h, "TRIXIUM_DNSTREAM_LANES") is None:
+            raise DeployError(f"{name} has no hybrid-model units (build trixium_fk33.py --hybrid)")
+        image = f"bonsai2p5-27b-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '16')}-fk33.img"
+    elif model == "27b2p5":
+        raise DeployError("27b2p5: the FK33's --hybrid build only (the XCU1525 image is not converted yet)")
     else:
+        if board == "fk33" and soc_constant(soc_h, "TRIXIUM_DNSTREAM_LANES") is not None:
+            raise DeployError(f"{name} is the --hybrid build: --model 27b2p5")
         image = f"bonsai-{model}-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '16')}.img"
     image = os.path.join(REPO, "models", "bons", image)
     print(f"deploy {os.path.relpath(out, REPO)} -> {board} at {conf['target']}:{conf['dir']}, "
@@ -413,7 +426,7 @@ def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, app
         # trixium_chat's tokenizer is the firmware's (software/lib, ../lib from user/).
         remote.scp([os.path.join("software", "lib", f) for f in ["trixium_tok.c", "trixium_tok.h"]], "lib/")
         # The tokenizers (the C chat tool wants the .bin, the Python client the .json).
-        for m in ["1.7b", "8b", "27b", "2b", "4b"]:
+        for m in ["1.7b", "8b", "27b", "27b-2.5", "2b", "4b"]:
             if os.path.exists(os.path.join(REPO, "models", m, "tokenizer.bin")):
                 remote.ssh(f"mkdir -p models/{m}")
                 remote.scp([os.path.join("models", m, f) for f in ["tokenizer.bin", "tokenizer.json"]], f"models/{m}/")

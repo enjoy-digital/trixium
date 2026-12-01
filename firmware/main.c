@@ -1775,6 +1775,16 @@ static void console_service(void)
         if (strncmp(str, "on", 2) == 0)  hybrid_lm_store = 1;
         if (strncmp(str, "off", 3) == 0) hybrid_lm_store = 0;
         printf("LMSTORE %s\n", hybrid_lm_store ? "on (logits stored every chunk)" : "off (the argmax tracker alone)");
+    } else if (strcmp(token, "dnmask") == 0) { // dnmask on|off: the DeltaNet conv list cached and started under the per-head scalars (on), or built after them
+        extern int hybrid_dn_mask;
+        if (strncmp(str, "on", 2) == 0)  hybrid_dn_mask = 1;
+        if (strncmp(str, "off", 3) == 0) hybrid_dn_mask = 0;
+        printf("dnmask %s\n", hybrid_dn_mask ? "on (conv list cached, started under the scalars)" : "off (built after the scalars)");
+    } else if (strcmp(token, "atpost") == 0) { // atpost on|off: the attention list built while the q/k/v+RoPE list runs (on), or after it
+        extern int hybrid_at_post;
+        if (strncmp(str, "on", 2) == 0)  hybrid_at_post = 1;
+        if (strncmp(str, "off", 3) == 0) hybrid_at_post = 0;
+        printf("atpost %s\n", hybrid_at_post ? "on (attention list built under q/k/v)" : "off (built after q/k/v)");
     } else if (strcmp(token, "dnzbeside") == 0) { // dnzbeside on|off: the DeltaNet z projection beside the conv's SiLU (on) or in the projection list
         extern int hybrid_dn_zbeside;
         if (strncmp(str, "on", 2) == 0)  hybrid_dn_zbeside = 1;
@@ -1831,6 +1841,10 @@ static void console_service(void)
         if (strncmp(str, "off", 3) == 0) engine_diag = 0;
         printf("ENGDIAG %s (per-op stall snapshots, ~2k cycles/op)\n",
                engine_diag ? "on" : "off");
+    } else if (strcmp(token, "dntest") == 0) {
+        char *e;
+        int rows = (int)strtoul(str, &e, 0);
+        hybrid_dntest(rows, (int)strtoul(e, NULL, 0));
     } else if (strcmp(token, "hdrload") == 0)
         hdrload();
     else if (strcmp(token, "tokload") == 0)

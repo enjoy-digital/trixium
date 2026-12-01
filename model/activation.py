@@ -157,18 +157,23 @@ def scratchpad_softmax_descriptor(*, src, n, rows, stride=0):
 
 # Projection Restore (unit 8) ----------------------------------------------------------------------
 
-def scratchpad_restore_descriptor(*, src, dst, exponents, elements, adjustment=0):
+def scratchpad_restore_descriptor(*, src, dst, exponents, elements, adjustment=0, src2=None):
     """Encode optional unit 8; check seq.projection_restore_abi major 1 first.
 
     Restore int32 to FP32 after any wrapping int32 K-segment reduction. The
     low lane at exponents holds signed int32 e8; adjustment is normally R-B.
     The client validates the full-width sum, physical spans and list protection.
     src==dst is supported; inactive final destination lanes are preserved.
+    src2 (ABI minor >= 1): restore the wrapping int32 sum src + src2 (two K-segment
+    partials); src2 may not overlap dst.
     """
     for name, value in (("src", src), ("dst", dst), ("exponents", exponents)):
         _sp_address(name, value)
+    if src2 is not None:
+        _sp_address("src2", src2)
     if not isinstance(elements, int) or not 1 <= elements < 65536:
         raise ValueError("elements must be in [1, 65535]")
     if not isinstance(adjustment, int) or not -(1 << 31) <= adjustment < 1 << 31:
         raise ValueError("adjustment must be a signed int32")
-    return [8, src, dst, exponents, elements, adjustment & 0xffffffff] + [0]*10
+    w6 = 0 if src2 is None else (1 << 31) | src2
+    return [8, src, dst, exponents, elements, adjustment & 0xffffffff, w6] + [0]*9

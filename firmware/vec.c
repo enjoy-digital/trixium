@@ -92,3 +92,17 @@ uint64_t vec_run(uint16_t pc, const int32_t *args, int n_args)
 
 #endif // CSR_TRIXIUM_VECUNIT_PROG_ADDR
 
+void vec_reduce_acc(uint32_t a, uint32_t b, uint32_t dst, uint32_t beats)
+{
+#ifdef CSR_TRIXIUM_VECUNIT_PROG_ADDR
+    int32_t args[4] = {(int32_t)a, (int32_t)b, (int32_t)dst, (int32_t)beats};
+    vec_run(PROG_REDUCE_ACC, args, 4);
+#else
+    volatile uint32_t *pa = (volatile uint32_t *)(SCRATCHPAD_BASE + a);
+    volatile uint32_t *pb = (volatile uint32_t *)(SCRATCHPAD_BASE + b);
+    volatile uint32_t *pd = (volatile uint32_t *)(SCRATCHPAD_BASE + dst);
+    for (uint32_t i = 0; i < 8u*beats; i++)
+        pd[i] = pa[i] + pb[i];          // uint32: the wrapping int32 sum
+#endif
+}
+

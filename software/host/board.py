@@ -465,7 +465,7 @@ def abtoggle(toggle, n, rounds, want=None):
             cycles = re.findall(r"[0-9]+ cycles/fwd", out)
             say(f"round {r} {toggle} {v:3s}: {cycles[-1] if cycles else ''}")
             for l in out.splitlines():
-                if re.match(r"(BENCH_PHASE|resprof|siluprof|listprof|dnhw|hybprof|dnprof|attnprof|floor)", l):
+                if re.match(r"(BENCH_PHASE|resprof|siluprof|listprof|unitprof|dnhw|hybprof|dnprof|attnprof|floor)", l):
                     say("    " + l)
     return 0
 

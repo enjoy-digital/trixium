@@ -127,6 +127,19 @@ void resident_keep_rsf(const void *dst) { resident_state()->keep_dst = dst; }
 static inline uint32_t had_flags(const struct resident_state *R) { return R->half ? BNS_SEQ_HAD_HALF : 0; }
 static inline uint32_t req_flags(const struct resident_state *R) { return R->half ? BNS_SEQ_REQ_HALF : 0; }
 
+// Restore ABI 1.1: the unit sums two K-segment partials (bns_seq_desc_restore_sum).
+static int restore_has_sum(void)
+{
+#if RESIDENT_BUILT
+    static int has = -1;
+    if (has < 0)
+        has = (trixium_seq_projection_restore_abi_read() & 0xffff) >= 1;
+    return has;
+#else
+    return 0;
+#endif
+}
+
 int resident_available(void)
 {
 #if RESIDENT_BUILT
@@ -204,9 +217,41 @@ struct list_prof {
 #define LISTPROF_N 16
 #define LP ((struct list_prof *)TRIXIUM_LISTPROF_ADDR)
 
+// The same intervals by descriptor kind (`unitprof`): the unit (word 0: 3 Hadamard, 4 quantize,
+// 5 requantize, 8 restore, 11 SiLU, 12 norm, 13 conv/add, 14 softmax), or 16 + the engine op's
+// kind (word 1: 16 ternary matvec, 18 fetch, 19 store, 21 DeltaNet stream, 22 attention);
+// 31: the bank's loader (descriptor 0). A posted list's descriptors are seen only when the CPU
+// polls, so an interval may hold several descriptors: it goes to the last one's kind.
+#define UP ((uint64_t *)TRIXIUM_UNITPROF_ADDR)
+
+static uint32_t up_kind(const volatile uint32_t *words, uint32_t d)
+{
+    if (!words || d == 0) return 31;
+    const volatile uint32_t *w = words + (d - 1)*16;
+    uint32_t k = w[0] & 0xff;
+    if (k == 1) return 16 + (w[1] & 0xf);
+    return k < 16 ? k : 15;
+}
+
 void resident_listprof_reset(void)
 {
     memset(LP, 0, sizeof(struct list_prof)*LISTPROF_N);
+    memset(UP, 0, 32*sizeof(uint64_t));
+}
+
+void resident_unitprof_print(uint32_t forwards)
+{
+    static const char *const names[32] = {
+        [0] = "stop", [3] = "hadamard", [4] = "quantize", [5] = "requantize", [8] = "restore",
+        [11] = "silu", [12] = "norm", [13] = "conv/add", [14] = "softmax", [15] = "other",
+        [16] = "matvec", [17] = "matvec-q8", [18] = "fetch", [19] = "store", [21] = "dnstream",
+        [22] = "attnstream", [23] = "prefetch", [31] = "loader"};
+    if (!forwards) return;
+    printf("unitprof (cycles/fwd):");
+    for (int k = 0; k < 32; k++)
+        if (UP[k])
+            printf(" %s %lu", names[k] ? names[k] : "?", (unsigned long)(UP[k]/forwards));
+    puts("");
 }
 
 void resident_listprof_print(uint32_t forwards)
@@ -260,7 +305,8 @@ struct rl_state {
     const char *what;
     uint32_t count, last_d, base, active;
     uint64_t last_t, end_t;
-    uint32_t ninv;                  // its stores' main-RAM spans, invalidated when it ends
+    const volatile uint32_t *words; // its descriptors 1.. (the staged build or the image)
+    uint32_t ninv;                 // its stores' main-RAM spans, invalidated when it ends
     void *inv[16];
     uint32_t inv_bytes[16];
     // The list being built (rl_begin, or a resident_* call).
@@ -298,7 +344,7 @@ _Static_assert(sizeof(struct rl_state) <= 1024, "rl_state window is 1 KB");
 // and compares it with its image (the simulation gate runs with it), and a replay whose
 // descriptor count differs from the image's is dropped and the list declined (the caller's
 // fallback). Keys are direct-mapped by hash; a collision evicts (a rebuild, nothing more).
-#define RLC_DESCS 32                      // descriptors per image (the longest list is 27)
+#define RLC_DESCS 48                      // descriptors per image (the 27B's DeltaNet conv: ~39)
 #define RLC_SLOTS 1024                    // 4-way sets by key hash (~165 names on the 2B);
                                           // a small heap (the simulation) gets 256 or 64
 struct rl_image {
@@ -456,6 +502,8 @@ static void loader_write(uint32_t bbase)
 // "waited": its build was hidden behind the list, listprof's `waits`).
 static int rl_wait_busy;
 
+static uint32_t rl_beats0[TRIXIUM_N_CHANNELS];  // `engdiag on`: the readers' counters at a list's start.
+
 static int run_list_wait(void)
 {
     struct rl_state *L = RLS;
@@ -477,13 +525,17 @@ static int run_list_wait(void)
             if (dc != last_d && dc < RS_DESC_MAX) {
                 uint64_t now = perf_now64();
                 prof->cyc[last_d] += now - last_t;       // descriptor last_d (and any skipped)
+                UP[up_kind(L->words, last_d)] += now - last_t;
                 last_t = now; last_d = dc;
             }
         }
         if (!(st & 1)) {
             L->end_t = perf_now64();
             if (prof) {
-                if (last_d < RS_DESC_MAX) prof->cyc[last_d] += L->end_t - last_t;
+                if (last_d < RS_DESC_MAX) {
+                    prof->cyc[last_d] += L->end_t - last_t;
+                    UP[up_kind(L->words, last_d)] += L->end_t - last_t;
+                }
                 prof->calls++;
                 if (count > prof->n) prof->n = count;
             }
@@ -511,6 +563,17 @@ static int run_list_wait(void)
                    what, (unsigned long)(st >> 8), (unsigned long)eq, (unsigned long)eh,
                    (unsigned long)er, (unsigned long)es, (unsigned long)trixium_engine_csr_status_read(),
                    (eq | eh | er | es) ? "" : " [timeout]");
+            // A timeout names the channel that fell behind: read beats delivered, AR and R
+            // handshakes per channel (free-running counters), and the loader's state.
+            if (!(eq | eh | er | es)) {
+                printf("resident: loader %08lx, beats/ar/r per channel:", (unsigned long)trixium_loader_status_read());
+                for (int c = 0; c < TRIXIUM_N_CHANNELS; c++) {
+                    trixium_engine_csr_perf_chan_write(c);
+                    printf(" ch%d=%lu/%lu/%lu", c, (unsigned long)(trixium_engine_csr_perf_beats_read() - rl_beats0[c]),
+                           (unsigned long)trixium_engine_csr_perf_ar_read(), (unsigned long)trixium_engine_csr_perf_r_read());
+                }
+                printf("\n");
+            }
             R->disabled = 1;
             engine_recover();
             return -1;
@@ -610,6 +673,7 @@ static int run_list_start(uint32_t count, const char *what)
     count++;
     L->prof = prof;
     L->what = what;
+    L->words = src;
     L->count = count;
     L->last_d = 0;
     L->base = L->bbase;
@@ -903,12 +967,15 @@ static int build_matvec_rows(uint32_t *n, const struct bons_entry *e, uint32_t r
     int nseg = (e->flags & FLAG_KSEG) ? model_entry_nkseg(e) : 1;
     if (nseg < 1 || nseg > 4)
         return -1;
+    // Two segments: the restore sums them (ABI 1.1), one descriptor and no vector unit;
+    // more: a vector program per extra segment.
+    int rsum = nseg == 2 && restore_has_sum();
 #ifndef CSR_TRIXIUM_VECUNIT_PROG_ADDR
-    if (nseg > 1)                                // The segment sum is a vector program.
+    if (nseg > 1 && !rsum)
         return -1;
 #endif
     if (RLS->replay) {                           // A replay: the image holds the descriptors.
-        *n += 2u*(uint32_t)nseg;
+        *n += 2u*(uint32_t)nseg - (uint32_t)rsum;
         return 0;
     }
     uint32_t ystride = ((rows*4 + 31) & ~31u);   // One int32 result stream per segment.
@@ -925,7 +992,7 @@ static int build_matvec_rows(uint32_t *n, const struct bons_entry *e, uint32_t r
         struct engine_op op;
         matvec_seg_op(&op, seg, row0, rpc, xoff, ystage + (uint32_t)k*ystride);
         desc_engine((*n)++, &op);
-        if (k) {
+        if (k && !rsum) {
             // Wrapping int32 sum of the segment partials, as the fused path's reduce_acc.
             int32_t a[4] = {(int32_t)ystage, (int32_t)(ystage + (uint32_t)k*ystride),
                             (int32_t)ystage, (int32_t)((rows + 7)/8)};
@@ -934,7 +1001,9 @@ static int build_matvec_rows(uint32_t *n, const struct bons_entry *e, uint32_t r
         xoff += seg->cols;
     }
     struct bns_seq_descriptor d;
-    if (bns_seq_desc_restore(&d, ystage, dst_sp, RS_E8, rows, (int32_t)e->rshift - (int32_t)e->bias))
+    int32_t adj = (int32_t)e->rshift - (int32_t)e->bias;
+    if (rsum ? bns_seq_desc_restore_sum(&d, ystage, ystage + ystride, dst_sp, RS_E8, rows, adj)
+             : bns_seq_desc_restore(&d, ystage, dst_sp, RS_E8, rows, adj))
         return -1;
     desc_words((*n)++, &d);
     return 0;
@@ -1404,6 +1473,11 @@ int rl_start(const char *what)
         resident_join();               // the caller's fallback may use the engine
         return -1;
     }
+    if (engine_diag)
+        for (int c = 0; c < TRIXIUM_N_CHANNELS; c++) {
+            trixium_engine_csr_perf_chan_write(c);
+            rl_beats0[c] = trixium_engine_csr_perf_beats_read();
+        }
     desc_stop(RLS->n++);
     return run_list_start(RLS->n, what);
 }
@@ -1432,6 +1506,13 @@ int rl_wait_desc(uint32_t k)
 int rl_wait(void)
 {
     return resident_join();
+}
+
+// A started list still running (one status read): lets the CPU's work between rl_start and
+// rl_wait start the next list as soon as this one ends.
+int rl_busy(void)
+{
+    return RLS->active && (trixium_seq_status_read() & 1);
 }
 
 /* SiLU Unit */
@@ -1933,6 +2014,7 @@ uint32_t resident_gate_patch(uint32_t fixmap_sp, uint32_t g_sp, uint32_t m_sp, f
 
 void resident_listprof_reset(void) {}
 void resident_listprof_print(uint32_t forwards) { (void)forwards; }
+void resident_unitprof_print(uint32_t forwards) { (void)forwards; }
 void resident_listprof_names(void) {}
 void resident_listcache_mode(int mode) { (void)mode; }
 void resident_listcache_print(void) {}
@@ -1993,6 +2075,7 @@ void rl_store_packets(void *dst, uint32_t packet_bytes, uint32_t packets, uint32
 int  rl_run(const char *what) { (void)what; return -1; }
 int  rl_start(const char *what) { (void)what; return -1; }
 int  rl_wait(void) { return -1; }
+int  rl_busy(void) { return 0; }
 int  rl_post(const char *what) { (void)what; return -1; }
 int  resident_join(void) { return 0; }
 uint32_t rl_count(void) { return 0; }

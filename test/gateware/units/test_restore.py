@@ -234,7 +234,7 @@ class RestoreSP(LiteXModule):
 
 def submit(dut, **changed):
     fields = dict(src=0x400, dst=0x1000, exponents=0x1fe0, elements=65, adjustment=0,
-                  protect_start=0, protect_end=64)
+                  protect_start=0, protect_end=64, sum=0, src2=0)
     fields.update(changed)
     for name, value in fields.items():
         yield getattr(dut.unit.cmd, name).eq(value)
@@ -245,11 +245,17 @@ def submit(dut, **changed):
     yield
 
 
-def valid(dut, words, *, exponent=0, adjustment=0, inplace=False, dst=None):
-    src = 0x400
+def valid(dut, words, *, exponent=0, adjustment=0, inplace=False, dst=None, words2=None):
+    src, src2 = 0x400, 0x1800
     dst = src if inplace else (0x1000 if dst is None else dst)
     beats = (len(words) + 7)//8
     source_tail = [0x7fffffff]*(8*beats - len(words))
+    extra = {}
+    if words2 is not None:
+        assert len(words2) == len(words)
+        for beat in range(beats):
+            yield dut.sp.mem[src2//32 + beat].eq(pack((words2 + source_tail)[8*beat:8*beat+8]))
+        extra = dict(sum=1, src2=src2)
     output_sentinel = pack([0xdeadbeef]*8)
     for beat in range(beats):
         yield dut.sp.mem[dst//32 + beat].eq(output_sentinel)
@@ -259,7 +265,7 @@ def valid(dut, words, *, exponent=0, adjustment=0, inplace=False, dst=None):
     yield dut.sp.mem[dst//32 - 1].eq(output_sentinel)
     if dst + 32*beats != 0x1fe0:
         yield dut.sp.mem[dst//32 + beats].eq(output_sentinel)
-    yield from submit(dut, src=src, dst=dst, elements=len(words), adjustment=adjustment)
+    yield from submit(dut, src=src, dst=dst, elements=len(words), adjustment=adjustment, **extra)
     rng, held = random.Random(91), None
     for cycle in range(4000):
         yield dut.grant.eq(cycle % 83 not in range(10, 42) and rng.randrange(3) != 0)
@@ -276,6 +282,8 @@ def valid(dut, words, *, exponent=0, adjustment=0, inplace=False, dst=None):
             break
     else:
         raise AssertionError('restore client timed out')
+    if words2 is not None:   # The vector unit's PROG_REDUCE_ACC: wrapping int32 sums.
+        words = [(a + b) & 0xffffffff for a, b in zip(words, words2)]
     result, error = expected(words, exponent + adjustment)
     assert not error
     for beat in range(beats):
@@ -285,7 +293,7 @@ def valid(dut, words, *, exponent=0, adjustment=0, inplace=False, dst=None):
             value = (data >> (32*lane)) & 0xffffffff
             assert value == ((result >> (32*i)) & 0xffffffff if i < len(words)
                              else (0x7fffffff if inplace else 0xdeadbeef)), (i, hex(value))
-    assert (yield dut.unit.read_beats) == beats + 1
+    assert (yield dut.unit.read_beats) == (2 if words2 is not None else 1)*beats + 1
     assert (yield dut.unit.output_beats) == beats
     assert (yield dut.unit.exponent) == exponent + adjustment
     assert (yield dut.sp.mem[0x1fe0//32]) == pack([exponent] + [0xbadf00d]*7)
@@ -306,6 +314,26 @@ def test_restore_sp_stalls_tail_scales_and_reuse(inplace, backend):
             words = [rng.getrandbits(32) for _ in range(count)] if exponent != 127 else [0]
             yield from valid(dut, words, exponent=exponent, adjustment=adjustment, inplace=inplace)
     run_tb(dut, run(), backend)
+
+
+@pytest.mark.parametrize('inplace', [False, True])
+def test_restore_sp_sum_of_two_segments(inplace):
+    # ABI 1.1: restore(src + src2), wrapping int32, under the same stalls, tails and reuse;
+    # a plain command after a sum one must not keep the second source.
+    dut = RestoreSP()
+    rng = random.Random(4242)
+    def run():
+        for count, exponent, adjustment in ((65, 3, -17), (8, -20, 0), (3, -127, -22),
+                                            (257, -65, 32), (1, 0, 0)):
+            words  = [rng.getrandbits(31) - (1 << 30) for _ in range(count)]
+            words2 = [rng.getrandbits(31) - (1 << 30) for _ in range(count)]
+            if count == 8:   # The wrap: INT32_MAX + 1 and INT32_MIN + -1.
+                words[:2], words2[:2] = [0x7fffffff, -(1 << 31)], [1, -1]
+            yield from valid(dut, words, exponent=exponent, adjustment=adjustment,
+                             inplace=inplace, words2=words2)
+            yield from valid(dut, words, exponent=exponent, adjustment=adjustment,
+                             inplace=inplace)
+    run_tb(dut, run(), "migen")
 
 
 def test_restore_sp_exact_end_and_readonly_metadata_alias():
@@ -336,6 +364,10 @@ def test_restore_sp_exact_end_and_readonly_metadata_alias():
     ({'src': 0x1fe0, 'elements': 9}, 2), ({'dst': 0x1fe0, 'elements': 9}, 2),
     ({'dst': 0x420}, 4), ({'dst': 0x3e0}, 4), ({'dst': 0x1fe0, 'elements': 1}, 4),
     ({'dst': 0}, 64), ({'protect_start': 0x1100, 'protect_end': 0x1101}, 64),
+    # sum (ABI 1.1): src2 aligned, in bounds, never overlapping dst (not even equal to it).
+    ({'sum': 1, 'src2': 0x801}, 1), ({'sum': 1, 'src2': 0x1fe0, 'elements': 9}, 2),
+    ({'sum': 1, 'src2': 0x1000}, 4), ({'sum': 1, 'src2': 0x1020}, 4),
+    ({'sum': 1, 'src2': 0x400, 'dst': 0x400}, 4),
 ])
 def test_restore_sp_rejects_before_memory_access(changed, mask):
     dut = RestoreSP()
@@ -486,7 +518,8 @@ def test_restoration_only_profile_list_bounds_before_fetch(base, count):
 
 
 @pytest.mark.parametrize('field,value', [(0, 8 | 1 << 10), (0, 8 | 1 << 4), (0, 9), (0, 7),
-    (1, 1 << 24), (2, 1 << 24), (3, 1 << 24), (4, 65536)] + [(field, 1) for field in range(6, 16)])
+    (1, 1 << 24), (2, 1 << 24), (3, 1 << 24), (4, 65536), (6, 0x81000000), (6, 0x40000800),
+    (6, 0x800)] + [(field, 1) for field in range(6, 16)])
 def test_restoration_reserved_fields_rejected_before_dispatch(field, value):
     words = descriptor()
     words[field] = value
@@ -501,13 +534,31 @@ def test_restoration_reserved_fields_rejected_before_dispatch(field, value):
     run_simulation(dut, run())
 
 
+def test_restoration_sum_descriptor_dispatch():
+    words = descriptor(src2=0x1800)
+    assert words[6] == 0x80001800
+    dut = fixture([words])
+    cmd = dut.seq.projection_restore_cmd
+    def run():
+        yield from start(dut.seq, 1)
+        for _ in range(30):
+            yield
+            if (yield cmd.valid):
+                break
+        else:
+            raise AssertionError('sum descriptor did not dispatch')
+        assert (yield cmd.sum) == 1 and (yield cmd.src2) == 0x1800
+        assert (yield cmd.src) == 0x800 and (yield cmd.elements) == 17
+    run_simulation(dut, run())
+
+
 @pytest.mark.parametrize('failure', [0, 8, 16, 64])
 def test_restoration_waits_nowait_engine_stable_dispatch_and_failure_wins(failure):
     fetch = [1 | (1 << 9), 2, 0, 0, 0x100, 3, 0, 0, 0, 0x800] + [0]*6
     dut = fixture([fetch, descriptor()])
     seq, cmd = dut.seq, dut.seq.projection_restore_cmd
     def run():
-        assert (yield seq.projection_restore_abi.status) == 0x10000
+        assert (yield seq.projection_restore_abi.status) == 0x10001   # 1.1: the sum (w6)
         yield from start(seq, 2)
         for _ in range(30):
             yield

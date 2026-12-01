@@ -209,6 +209,8 @@ static uint32_t seq_salt(int r)
 #endif
 int hybrid_softmax_unit = 1;             // Console `softmaxunit off`: the CPU softmax instead of unit 14.
 int hybrid_dn_list = 1;                  // Console `dnlist off`: the DeltaNet heads op through the CSRs
+int hybrid_dn_mask = 1;
+int hybrid_at_post = 1;            // `atpost`: the attention list built under the q/k/v list                  // Console `dnmask off`: the DeltaNet conv list built (uncached) after the per-head scalars
 int hybrid_dn_zbeside = 0;               // Console `dnzbeside on`: z beside the conv's SiLU, not in the projection list (A/B pending on the card)
                                          // (its ENGSTALL diagnostics) instead of the merged core list.
 int hybrid_fuse_out = 1;                 // Console `fuseout off`: the output projection, the residual add
@@ -369,6 +371,47 @@ static void dn_hw_reset(void)
     }
 }
 #endif
+
+// Console `dntest rows [mode]`: the DeltaNet stream op alone on zero records (mode 0), or the
+// same spans as a plain fetch per channel (mode 1) or a store per channel (mode 2): which half
+// of the stream a memory system does not serve.
+#define DNTEST_SLOT0 0x18000u
+void hybrid_dntest(int rows, int mode)
+{
+#ifdef TRIXIUM_HAS_DNSTREAM
+    if (!dn_hbm_base) { puts("dntest: no stream state (hdrload first)"); return; }
+    if (rows < 1 || rows > nv) rows = nv;
+    volatile uint32_t *z = (volatile uint32_t *)(SCRATCHPAD_BASE + DNTEST_SLOT0);
+    for (int i = 0; i < 8*rows; i++) z[i] = 0;
+    (void)z[8*rows - 1];
+    struct engine_op o = {0};
+    uint64_t t0 = perf_now64();
+    if (mode == 0) {
+        o.kind    = ENGINE_KIND_DNSTREAM;
+        o.rows    = (uint16_t)rows;
+        o.wbase   = dn_hbm_base;
+        o.dstride = (dn_set_bytes/32u) & 0xFFFFFF;
+        o.wlen    = (uint32_t)rows*DN_STREAM_BEATS;
+        o.xsrc    = DNTEST_SLOT0;
+        o.bias    = 1;
+        engine_run(&o);
+    } else {
+        for (uint32_t c = 0; c < (uint32_t)n_ch && !engine_wedged; c++) {
+            memset(&o, 0, sizeof(o));
+            o.kind  = ENGINE_KIND_STORE;
+            o.chan  = (uint8_t)c;
+            o.wbase = dn_hbm_base + dn_set_bytes;
+            o.wlen  = (uint32_t)rows*DN_STREAM_BEATS;
+            o.xsrc  = DN_SP_STATE;
+            engine_run(&o);
+        }
+    }
+    printf("dntest: rows %d mode %d %s, %lu cycles\n", rows, mode, engine_wedged ? "STALLED" : "done",
+           (unsigned long)(perf_now64() - t0));
+#else
+    (void)rows; (void)mode; puts("dntest: no DeltaNet stream in this bitstream");
+#endif
+}
 
 /* Controls */
 /*----------*/
@@ -827,8 +870,16 @@ int hybrid_init(void)
         uint64_t limit = chan_limit();
         dn_set_bytes = 0;
 #ifdef TRIXIUM_DNSTREAM_WOFF
-        // The second set when it fits (the write offset is a signed 24-bit beat count).
-        if ((uint64_t)dn_hbm_base + 2u*state_per_channel <= limit && state_per_channel < (8ull << 20)*32u) {
+        // The second set when it fits (the write offset is a signed 24-bit beat count). Before
+        // version 2 the gateware extended its sign over 32 bits only: on the FK33's 33-bit HBM
+        // address space a negative offset then lands 4 GB away, so such a bitstream keeps one
+        // set, in place (no checkpoints).
+#if defined(TRIXIUM_LOADER_ADDS_CHAN_OFFSET) && (TRIXIUM_DNSTREAM_WOFF + 0 < 2)
+        if (0)
+#else
+        if ((uint64_t)dn_hbm_base + 2u*state_per_channel <= limit && state_per_channel < (8ull << 20)*32u)
+#endif
+        {
             dn_set_bytes = (uint32_t)state_per_channel;
             state_per_channel *= 2u;
         }
@@ -1286,6 +1337,7 @@ void hybrid_stats_print(void)
                    (unsigned long)(R->fallbacks/hyb_forwards_profiled),
                    resident_active() ? "on" : "off");
         resident_listprof_print(hyb_forwards_profiled);
+        resident_unitprof_print(hyb_forwards_profiled);
         resident_listcache_print();
         if (R->silu_lists)
             printf("siluprof: per fwd %lu ffn lists (%lu cycles), %lu fixups total\n",
@@ -1560,10 +1612,29 @@ static uint32_t dnr_align(uint32_t x) { return (x + 31u) & ~31u; }
 #ifdef TRIXIUM_HAS_DNSTREAM
 // The stream op's records: one per head in processing order at slot0 (q, k, v, out byte
 // addresses; decay, beta, scale), from betab/gb.
-static void dn_stream_records(uint32_t slot0, uint32_t ho, float scale, int rep)
+// The conv list started as soon as the projections end (dnmask), polled from the CPU's work
+// under them: 0 (started, or not yet), -1 the projections failed (nothing of the layer moved),
+// -2 the conv's start failed.
+static int dn_conv_kick(int *started)
+{
+    if (!started || *started || rl_busy())
+        return 0;
+    if (rl_wait())
+        return -1;
+    if (rl_start("deltanet conv"))
+        return -2;
+    *started = 1;
+    return 0;
+}
+
+static int dn_stream_records(uint32_t slot0, uint32_t ho, float scale, int rep, int *conv_started)
 {
     volatile uint32_t *rec = (volatile uint32_t *)(SCRATCHPAD_BASE + slot0);
     for (int hi = 0; hi < nv; hi++) {
+        if ((hi & 3) == 0) {
+            int rc = dn_conv_kick(conv_started);
+            if (rc) return rc;
+        }
         int kh = hi/rep, hh = (hi - kh*rep)*nk + kh;
         volatile uint32_t *w = rec + 8*hi;
         w[0] = DNR_QKV + 4u*(uint32_t)(kh*hk);
@@ -1575,6 +1646,7 @@ static void dn_stream_records(uint32_t slot0, uint32_t ho, float scale, int rep)
         w[6] = f32_bits(scale);
         w[7] = 0;
     }
+    return 0;
 }
 #endif
 
@@ -1626,7 +1698,7 @@ static int deltanet_layer_resident(int l, const float *h, float *out)
     // Needs qkv and z in one K-segment each: several would stage partials above their
     // regions, over BA/AL and the records.
     const struct bons_entry *e_qkv = model_entry(ROLE_ATTN_QKV, l), *e_z = model_entry(ROLE_ATTN_ZGATE, l);
-    int early = 0;
+    int early = 0, conv_started = 0;
 #ifdef TRIXIUM_HAS_DNSTREAM
     early = dn_hw && HP->dnstream_active && z_stays && e_qkv && e_z &&
             !(e_qkv->flags & FLAG_KSEG) && !(e_z->flags & FLAG_KSEG);
@@ -1656,8 +1728,15 @@ static int deltanet_layer_resident(int l, const float *h, float *out)
     int p2 = p1 + 1 == CW ? 0 : p1 + 1, pn = p2 + 1 == CW ? 0 : p2 + 1;
     float *x0 = dn_conv_slot(s, p0, C), *x1 = dn_conv_slot(s, p1, C), *x2 = dn_conv_slot(s, p2, C);
     float *xn = dn_conv_slot(s, pn, C);
+    /* Named by everything its descriptors depend on (the layer's taps and window slots, z    */
+    /* beside or not): the window rotates over dn_conv_w phases, so a layer has that many     */
+    /* images and the build (~13k cycles on the 27B, in the projections' window) replays.     */
 #define DN_CONV_LIST() do {                                                                      \
-        rl_begin();                                                                              \
+        if (hybrid_dn_mask)                                                                      \
+            rl_begin_keyed(0x05000000u | (uint32_t)l << 8 | (uint32_t)p0 << 1 | (uint32_t)zbeside, \
+                           (uint32_t)(uintptr_t)x0, (uint32_t)(uintptr_t)conv_w[l]);             \
+        else                                                                                     \
+            rl_begin();                                                                          \
         /* Raw transfers: the taps were cleaned once at load, and the window is device-owned */  \
         /* (the CPU path flushes it around its own use, hybrid_reset after its memset).      */  \
         rl_fetch_raw(conv_w[l], 16*(C < CH ? C : CH), W);                                        \
@@ -1709,26 +1788,48 @@ static int deltanet_layer_resident(int l, const float *h, float *out)
         }
         if (rl_start("deltanet projections"))
             return -1;
+        // The conv list into the other descriptor bank while qkv and z stream (a replay once
+        // the layer's window phase was seen), then the per-head scalars: the conv list starts
+        // as soon as the projections end, the scalars and records (the core list's, which
+        // touch none of the conv's regions) finishing under it.
+        int mask = hybrid_dn_mask;
+        uint64_t tc = perf_now64();
+        if (mask) {
+            perf_enter(OP_DN_CONV);
+            DN_CONV_LIST();
+            perf_exit(OP_DN_CONV);
+            conv_dt = perf_now64() - tc;
+        }
         if (rl_wait_desc(k_ba) == 0) {
             uint64_t ta = perf_now64();
             perf_enter(OP_DN_ACT);
             const volatile float *bsp = (const volatile float *)(SCRATCHPAD_BASE + BA);
             const volatile float *asp = (const volatile float *)(SCRATCHPAD_BASE + AL);
             for (int hh = 0; hh < nv; hh++) {
+                if ((hh & 3) == 0) {
+                    int rc = dn_conv_kick(mask ? &conv_started : NULL);
+                    if (rc == -1) return -1;   // nothing of the layer's state has moved yet
+                    if (rc) goto fatal;
+                }
                 betab[hh] = sigmoidf(bsp[hh]);
                 gb[hh]    = softplusf(asp[hh] + ssm_dt[l][hh])*ssm_a[l][hh];
             }
-            dn_stream_records(SLOT0, HO, scale, rep);
+            {
+                int rc = dn_stream_records(SLOT0, HO, scale, rep, mask ? &conv_started : NULL);
+                if (rc == -1) return -1;
+                if (rc) goto fatal;
+            }
             perf_exit(OP_DN_ACT);
             act_dt = perf_now64() - ta;
         }
-        // The conv list into the other descriptor bank while qkv and z stream.
-        uint64_t tc = perf_now64();
-        perf_enter(OP_DN_CONV);
-        DN_CONV_LIST();
-        perf_exit(OP_DN_CONV);
-        conv_dt = perf_now64() - tc;
-        if (rl_wait())
+        if (!mask) {
+            tc = perf_now64();
+            perf_enter(OP_DN_CONV);
+            DN_CONV_LIST();
+            perf_exit(OP_DN_CONV);
+            conv_dt = perf_now64() - tc;
+        }
+        if (!conv_started && rl_wait())
             return -1;                 // nothing of the layer's state has moved yet
 #ifdef P2_BUILT
         if (lead)
@@ -1760,7 +1861,7 @@ static int deltanet_layer_resident(int l, const float *h, float *out)
     if (!early)
         DN_CONV_LIST();
 #undef DN_CONV_LIST
-    if (rl_start("deltanet conv"))
+    if (!conv_started && rl_start("deltanet conv"))
         goto fatal;
     uint64_t ta = perf_now64();
     perf_enter(OP_DN_ACT);
@@ -1771,7 +1872,7 @@ static int deltanet_layer_resident(int l, const float *h, float *out)
         }
 #ifdef TRIXIUM_HAS_DNSTREAM
         if (dn_hw && HP->dnstream_active)
-            dn_stream_records(SLOT0, HO, scale, rep);
+            (void)dn_stream_records(SLOT0, HO, scale, rep, NULL);
 #endif
     }
     perf_exit(OP_DN_ACT);
@@ -2153,18 +2254,30 @@ static int attn_stream(int a, int T, uint32_t slot, float scale, int gated, cons
     // One scores and one values record per kv-head slice (at_sg heads, ns query heads): the
     // scores records at AT_REC, the values records after them.
     uint32_t nsl = nkv/(uint32_t)at_sg, ns = nq/nsl, vrec = AT_REC + 32u*nsl;
-    if (fits) {
-        for (uint32_t sl = 0; sl < nsl; sl++) {
-            volatile uint32_t *rs = rec + 8u*sl, *rv = rec + 8u*(nsl + sl);
-            uint32_t w0 = (sl*(uint32_t)at_sg) << 1 | ns << 8 | (nq/nkv) << 16 | nkv << 24;
-            rs[0] = w0 | 0;  rs[1] = (uint32_t)T; rs[2] = hd; rs[3] = QB + sl*ns*qstride*4u;
-            rs[4] = qstride*4u; rs[5] = AT_SP + sl*ns*Tp*4u; rs[6] = Tp*4u; rs[7] = f32_bits(scale);
+    // The records go to the scratchpad by the CPU, over the q/k/v list's norm weights (AT_REC):
+    // a q/k/v list still in flight (posted, the attention list built under it) is joined first,
+    // as late as possible (just before this list's start).
+#define AT_RECORDS() do {                                                                         \
+        if (resident_join()) {                                                                    \
+            HP->attnstream_active = 0;                                                            \
+            return -1;                                                                            \
+        }                                                                                         \
+        for (uint32_t sl = 0; sl < nsl; sl++) {                                                   \
+            volatile uint32_t *rs = rec + 8u*sl, *rv = rec + 8u*(nsl + sl);                       \
+            uint32_t w0 = (sl*(uint32_t)at_sg) << 1 | ns << 8 | (nq/nkv) << 16 | nkv << 24;       \
+            rs[0] = w0 | 0;  rs[1] = (uint32_t)T; rs[2] = hd; rs[3] = QB + sl*ns*qstride*4u;      \
+            rs[4] = qstride*4u; rs[5] = AT_SP + sl*ns*Tp*4u; rs[6] = Tp*4u; rs[7] = f32_bits(scale); \
+            AT_REC_I8();                                                                          \
+            rv[0] = w0 | 1;  rv[1] = (uint32_t)T; rv[2] = hd; rv[3] = AT_SP + sl*ns*Tp*4u;        \
+            rv[4] = Tp*4u;   rv[5] = AT_O + sl*ns*hd*4u; rv[6] = hd*4u; rv[7] = 0;                \
+        }                                                                                         \
+    } while (0)
 #ifdef TRIXIUM_ATTN_INT8
-            rs[3] = AT_I8_QQ + sl*ns*qop; rs[4] = qop;
+#define AT_REC_I8() do { rs[3] = AT_I8_QQ + sl*ns*qop; rs[4] = qop; } while (0)
+#else
+#define AT_REC_I8() do { } while (0)
 #endif
-            rv[0] = w0 | 1;  rv[1] = (uint32_t)T; rv[2] = hd; rv[3] = AT_SP + sl*ns*Tp*4u;
-            rv[4] = Tp*4u;   rv[5] = AT_O + sl*ns*hd*4u; rv[6] = hd*4u; rv[7] = 0;
-        }
+    if (fits) {
         if (!qsp)
             rl_fetch(q, nq*qstride*4u, AT_Q);
 #ifdef TRIXIUM_ATTN_INT8
@@ -2188,6 +2301,8 @@ static int attn_stream(int a, int T, uint32_t slot, float scale, int gated, cons
     }
     AT_SUB(1);
     if (!usm) {
+        if (fits)
+            AT_RECORDS();
         // Posted: the values list is built while the scores run (it fetches the probabilities
         // only after the softmax below has cleaned them to main RAM).
         if (rl_post("attention scores")) {
@@ -2235,6 +2350,10 @@ static int attn_stream(int a, int T, uint32_t slot, float scale, int gated, cons
         rl_store(attnb, nq*hd*4u, AT_O);
     }
     AT_SUB(4);
+    if (usm)
+        AT_RECORDS();
+#undef AT_RECORDS
+#undef AT_REC_I8
     if (!usm) {
         if (resident_join()) {
             HP->attnstream_active = 0;
@@ -2430,7 +2549,11 @@ static int attention_layer(int l, const float *h, float *out)
             rl_store(kb, 4*(uint32_t)kv_dim, KS);
             rl_store(vb, 4*(uint32_t)kv_dim, VS);
         }
-        normed = rl_run(want_rope ? "attention q/k/v+rope" : "attention q/k/v") == 0;
+        // With the RoPE on unit 12 the attention stream follows (want_rope implies it): the
+        // list is posted and the attention list built under it (attn_stream joins it before
+        // writing its records over NQ/NK); `atpost off`: run to completion first.
+        const char *qkv_name = want_rope ? "attention q/k/v+rope" : "attention q/k/v";
+        normed = (want_rope && hybrid_at_post ? rl_start(qkv_name) : rl_run(qkv_name)) == 0;
 #ifdef P2_BUILT
         if (normed && lead)
             p2_parked = 1;
@@ -2568,7 +2691,7 @@ static int attention_layer(int l, const float *h, float *out)
     }
     t1 = perf_now64(); HP->at_core += t1 - t0; t0 = t1;
     // The out projection (attnb fetched), the residual add and the FFN norm as one list.
-    if (out_resid_build(attnb, (uint32_t)n_embd, model_entry(ROLE_ATTN_OUT, l), norm_ffn[l],
+    if (out_resid_build(attnb, (uint32_t)q_dim, model_entry(ROLE_ATTN_OUT, l), norm_ffn[l],
                         infer_dbg_armed() != 0, OUT_SITE_ATTN, l) == 0) {
         int rc = out_resid_start();
         if (rc != -1) {

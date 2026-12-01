@@ -7,13 +7,14 @@
 """gateware/units/fp32.py: the exact FP32 operators and FP32ArgmaxTracker."""
 
 import subprocess
+import types
 
 import numpy as np
 import pytest
 
 from migen import Module, Signal, run_simulation
 
-from gateware.units.fp32 import CANONICAL_NAN, FP32Add, FP32DivSqrt, FP32Fma, FP32Mul, FP32ArgmaxTracker
+from gateware.units.fp32 import CANONICAL_NAN, FP32Add, FP32Add3, FP32DivSqrt, FP32Fma, FP32Mul, FP32ArgmaxTracker
 from model.rv32_math import fma32
 
 from common import RTL
@@ -62,11 +63,13 @@ def expected(op, a, b):
     return canon(r)
 
 
-@pytest.fixture(scope="module")
-def compiled():
+# The same harness around FP32Add (five stages) or FP32Add3 (three).
+@pytest.fixture(scope="module", params=[FP32Add, FP32Add3], ids=["add5", "add3"])
+def compiled(request):
+    add_cls = request.param
     top = Module()
     top.submodules.mul = mul = FP32Mul()
-    top.submodules.add = add = FP32Add()
+    top.submodules.add = add = add_cls()
     top.submodules.ds = ds = FP32DivSqrt()
     top.submodules.fma = fma = FP32Fma()
     ports = {"mul_a": mul.a, "mul_b": mul.b, "mul_r": mul.r, "mul_ce": mul.ce,
@@ -74,7 +77,7 @@ def compiled():
              "fma_a": fma.a, "fma_b": fma.b, "fma_c": fma.c, "fma_r": fma.r, "fma_ce": fma.ce,
              "ds_a": ds.a, "ds_b": ds.b, "ds_op": ds.op, "ds_start": ds.start, "ds_done": ds.done,
              "ds_r": ds.r}
-    lat = {"mul_latency": FP32Mul.LATENCY, "add_latency": FP32Add.LATENCY, "fma_latency": FP32Fma.LATENCY}
+    lat = {"mul_latency": FP32Mul.LATENCY, "add_latency": add_cls.LATENCY, "fma_latency": FP32Fma.LATENCY}
     for name, sig in ports.items():
         sig.name_override = name
     consts = {}
@@ -82,12 +85,15 @@ def compiled():
         s = Signal(8, name_override=name)
         top.comb += s.eq(value)
         consts[name] = s
-    return Simulator(top, ios=dict(ports, **consts), name="fp32x",
-                     driver=(RTL / "fp32_exact.cpp").read_text()).binary
+    binary = Simulator(top, ios=dict(ports, **consts), name="fp32x",
+                       driver=(RTL / "fp32_exact.cpp").read_text()).binary
+    return types.SimpleNamespace(binary=binary, add_cls=add_cls)
 
 
 @pytest.mark.parametrize("op,n", [("mul", 400000), ("add", 400000), ("div", 60000), ("sqrt", 60000)])
 def test_compiled_operator_equals_ieee(tmp_path, compiled, op, n):
+    if compiled.add_cls is not FP32Add and op != "add":
+        pytest.skip("the three-stage build differs in its adder only")
     a, b = operands({"mul": 1, "add": 2, "div": 3, "sqrt": 4}[op], n)
     if op == "sqrt":
         a = np.concatenate([a, np.abs(a.view(f32)).view(np.uint32)])     # plenty of positives
@@ -95,12 +101,14 @@ def test_compiled_operator_equals_ieee(tmp_path, compiled, op, n):
     want = expected(op, a, b)
     vec = tmp_path / f"{op}.bin"
     np.stack([a, b, want], axis=1).astype("<u4").tofile(vec)
-    run = subprocess.run([str(compiled), op, str(vec)], capture_output=True, text=True, timeout=900)
+    run = subprocess.run([str(compiled.binary), op, str(vec)], capture_output=True, text=True, timeout=900)
     print(run.stdout, run.stderr[-3000:])
     assert run.returncode == 0, run.stdout + run.stderr[-3000:]
 
 
 def test_compiled_fma_equals_fmaf(tmp_path, compiled):
+    if compiled.add_cls is not FP32Add:
+        pytest.skip("the three-stage build differs in its adder only")
     """FP32Fma against the host libm's fmaf (one rounding): random operands of every class with
     the exp polynomial's shape mixed in (|r| < 0.35, p near 1, the constants), cancellations
     (c = -(a*b) nearly), tiny products under a normal addend and the reverse."""
@@ -129,7 +137,7 @@ def test_compiled_fma_equals_fmaf(tmp_path, compiled):
             want[i] = canon(fma32(fa[i], fb[i], fc[i]))
     vec = tmp_path / "fma.bin"
     np.stack([a, b, c, want], axis=1).astype("<u4").tofile(vec)
-    run = subprocess.run([str(compiled), "fma", str(vec)], capture_output=True, text=True, timeout=900)
+    run = subprocess.run([str(compiled.binary), "fma", str(vec)], capture_output=True, text=True, timeout=900)
     print(run.stdout, run.stderr[-3000:])
     assert run.returncode == 0, run.stdout + run.stderr[-3000:]
 

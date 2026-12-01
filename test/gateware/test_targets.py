@@ -217,3 +217,65 @@ def test_ypcb_crg_clocks():
     freqs = sorted(round(v[1]/1e6, 2) for v in crg.pll.clkouts.values())
     assert freqs == [133.33, 150.0, 200.0]
     assert crg.pll.clkin_freq == 50e6
+
+# FK33 hybrid --------------------------------------------------------------------------------------
+
+def test_fk33_hybrid_windows_and_ports():
+    """The FK33's 27B build (trixium_fk33.py --hybrid): the 8 GB HBM as one memory. The sixteen
+    channel windows sit above the CPU's main_ram and the header staging area and end inside the
+    8 GB; each holds the 27B at 5 trits per byte with its KV reservation, both DeltaNet state
+    sets and the attention stream's rows; every channel has an HBM AXI port of its own (never
+    the CPU's port 0), the one of a pseudo-channel its weights lie on; and the board's
+    converter windows (software/cli.py) are the target's."""
+    import trixium_fk33 as target
+    from model.layout import HBM_WEIGHT_BASE, ddr_chan_stride
+    from software.cli import board_windows, BOARDS
+
+    n      = 16
+    stride = ddr_chan_stride(target.HYBRID_HBM_SIZE, n)
+    assert stride % 0x10000 == 0 and stride % 32 == 0
+    assert HBM_WEIGHT_BASE >= target.HYBRID_MAIN_RAM_SIZE + 0x100000
+    assert HBM_WEIGHT_BASE + n*stride <= target.HYBRID_HBM_SIZE
+
+    # The 27B per channel (bytes): weights (trit5, no emb16: 6.384 GB over 16 channels), the
+    # converter's KV reservation, two DeltaNet state sets, the attention stream's K and V rows
+    # at 2,048 positions (hybrid.c's placement).
+    n_layer, n_kv_head, head_dim, max_ctx = 64, 4, 256, 2048
+    n_dn, nv, n_attn = 48, 48, 16
+    weights = 399_000_000
+    kv      = n_layer*n_kv_head*2*((max_ctx + n - 1)//n)*(1 + head_dim//32)*32
+    state   = 2*((n_dn*nv + n - 1)//n)*128*128*4
+    attn    = n_attn*2*((max_ctx + n - 1)//n)*(n_kv_head*head_dim//8)*32
+    assert weights + kv + state + attn + 0x10000 <= stride - 0x1000
+
+    ports = [target.hybrid_chan_port(c, stride) for c in range(n)]
+    assert len(set(ports)) == n and 0 not in ports and max(ports) < 32
+    for c, p in enumerate(ports):
+        base = HBM_WEIGHT_BASE + c*stride
+        assert base//target.HYBRID_PC_SIZE <= p <= (base + target.HYBRID_WEIGHT_SPAN)//target.HYBRID_PC_SIZE
+
+    assert BOARDS["fk33-hybrid"]["channels"] == n and BOARDS["fk33-hybrid"]["trit5"]
+    assert board_windows("fk33-hybrid", n) == (stride, stride, 0)
+
+
+def test_fk33_hybrid_hbm_clock_window():
+    """The HBM AXI clock (sys) sits in [tck/4, tck/2] of the stack clock: 212.5 MHz at 800 MHz,
+    the hybrid build's 125 MHz at 400 MHz; and the 400 MHz IP file differs from the 800 MHz one
+    in its clocks and the timings derived from them only (same stacks, AXI switch, address maps,
+    read/write reordering)."""
+    import json, re
+    import trixium_fk33 as target
+
+    assert target.HBM_CLK_FREQS["hbm_800"]/4 <= 212.5e6 <= target.HBM_CLK_FREQS["hbm_800"]/2
+    assert target.HBM_CLK_FREQS["hbm_400"]/4 <= 125e6   <= target.HBM_CLK_FREQS["hbm_400"]/2
+    def params(path):
+        p = json.load(open(path))["ip_inst"]["parameters"]["component_parameters"]
+        return {k: v[0].get("value") for k, v in p.items()}
+    a, b = params(target.HBM_XCI), params(target.HBM_XCI_HYBRID)
+    assert a.keys() == b.keys()
+    clocked = re.compile(r"Component_Name|MMCM|_CLK|TCK|FREQ|LINE_RATE|HBM_CP|FBDIV|CP_RES|REF_CMD_PERIOD|"
+                         r"USER_t[A-Z]")
+    diff = sorted(k for k in a if a[k] != b[k] and not clocked.search(k))
+    assert diff == [], diff
+    assert b["USER_HBM_TCK_0"] == b["USER_HBM_TCK_1"] == "400" and b["USER_EN_LOW_FREQ"] == "TRUE"
+    assert b["USER_SWITCH_ENABLE_00"] == b["USER_SWITCH_ENABLE_01"] == "TRUE"

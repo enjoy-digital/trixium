@@ -156,6 +156,7 @@ int  rl_run(const char *what);
 // have two banks). A failed start needs no rl_wait.
 int  rl_start(const char *what);
 int  rl_wait(void);
+int  rl_busy(void);                       // the started list still runs (one status read)
 // rl_start without a wait: the list stays in flight while the caller builds the next one,
 // whose start (rl_start, rl_run, any resident_* list) waits for it first; resident_join()
 // waits for it explicitly (before the CPU reads what it wrote, or uses the engine). Its
@@ -229,6 +230,7 @@ struct resident_state {
 struct resident_state *resident_state(void);
 void resident_stats_reset(void);
 void resident_listprof_print(uint32_t forwards);   // `listprof` lines (stats)
+void resident_unitprof_print(uint32_t forwards);   // `unitprof` line (stats): cycles per descriptor kind
 void resident_listprof_names(void);                // `TPL` lines (tprof dump)
 void resident_listcache_mode(int mode);            // 0 off, 1 on, 2 verify (every image rebuilt)
 void resident_listcache_print(void);               // `listcache` line (stats)

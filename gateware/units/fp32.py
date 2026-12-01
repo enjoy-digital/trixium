@@ -216,14 +216,22 @@ class _RoundPack(LiteXModule):
 
 class FP32Add(LiteXModule):
     """r = RNE(a + b), IEEE signed-zero rules (x + -x = +0; -0 + -0 = -0). No reset: the caller
-    tracks validity."""
+    tracks validity. `fast`: three register stages instead of five (align + add, then
+    normalise + round, each in one clock), the same results (FP32Add3)."""
     LATENCY = 5
 
-    def __init__(self):
+    def __init__(self, fast=False):
         self.a, self.b, self.r = Signal(32), Signal(32), Signal(32)
         self.ce = Signal(reset=1)
 
         # # #
+
+        # A stage's registers, or (fast: merged into the next stage) plain wires.
+        def stage(merged, *stmts):
+            if merged:
+                self.comb += list(stmts)
+            else:
+                self.sync += If(self.ce, *stmts)
 
         ua, ub = _Unpack(self.a), _Unpack(self.b)
         self.submodules += ua, ub
@@ -263,7 +271,7 @@ class FP32Add(LiteXModule):
         s2_big, s2_small = Signal(27), Signal(27)
         s2_bs, s2_sub, s2_be, s2_special, s2_sval, s2_zsign = (Signal(), Signal(), Signal(8),
                                                               Signal(), Signal(32), Signal())
-        self.sync += If(self.ce,
+        stage(fast,
             s2_big.eq(Cat(C(0, 3), s1_bm)), s2_small.eq(dq | dst),
             s2_bs.eq(s1_bs), s2_sub.eq(s1_sub), s2_be.eq(s1_be),
             s2_special.eq(s1_special), s2_sval.eq(s1_sval), s2_zsign.eq(s1_zsign))
@@ -291,7 +299,7 @@ class FP32Add(LiteXModule):
         s4_e = Signal((11, True))
         s4_bs, s4_special, s4_sval, s4_zero, s4_zsign = (Signal(), Signal(), Signal(32), Signal(),
                                                          Signal())
-        self.sync += If(self.ce,
+        stage(fast,
             If(s3_sum[27],
                 s4_n.eq(Cat(s3_sum[1] | s3_sum[0], s3_sum[2:28])), s4_e.eq(s3_be + 1),
             ).Else(
@@ -305,6 +313,13 @@ class FP32Add(LiteXModule):
         self.sync += If(self.ce, self.r.eq(
             Mux(s4_special, s4_sval, Mux(s4_zero, Cat(C(0, 31), s4_zsign), pack.word))))
         reset_less_registers(self)
+
+class FP32Add3(FP32Add):
+    """FP32Add in three register stages (compare | align + add | normalise + round + pack)."""
+    LATENCY = 3
+
+    def __init__(self):
+        FP32Add.__init__(self, fast=True)
 
 # FP32 FMA -----------------------------------------------------------------------------------------
 
@@ -634,6 +649,13 @@ class ExactFP32Add(_ValidAdapter):
 
     def __init__(self):
         _ValidAdapter.__init__(self, FP32Add)
+
+class ExactFP32Add3(_ValidAdapter):
+    """ExactFP32Add on FP32Add3: latency 3 (the DeltaNet stream's two sub-lanes, R = 4 rows)."""
+    latency = FP32Add3.LATENCY
+
+    def __init__(self):
+        _ValidAdapter.__init__(self, FP32Add3)
 
 class ExactFP32Mul(_ValidAdapter):
     latency = FP32Mul.LATENCY

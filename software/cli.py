@@ -46,7 +46,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # at a 1 GB stride, the last one 96 KB short (the bank-group skew); the YPCB-00338 splits each
 # 2 GB DDR3 controller above the weight base evenly between its windows (trixium_ypcb.py: 864 MB
 # at 4 channels, 432 MB at 8), the last one short of its bank skew (64 KB / windows each).
-BOARD_SUFFIX = {"fk33": "", "xcu1525": "-xcu1525", "ypcb": "-ypcb", "ti375": "-ti375"}
+BOARD_SUFFIX = {"fk33": "", "xcu1525": "-xcu1525", "ypcb": "-ypcb", "ti375": "-ti375", "fk33-hybrid": "-fk33"}
 
 # Engine channels of each board's bitstream (convert's default --channels), and the boards whose
 # bitstream unpacks 5-trit codes (convert's default --trit5).
@@ -58,6 +58,9 @@ BOARDS = {
     "ypcb":    dict(memctrl=2, ctrl_size=2 << 30, channels=8,  trit5=True),
     # The Efinix Ti375 C529 kit: one 1 GB LPDDR4x controller, four channels on it (trixium_ti375.py).
     "ti375":   dict(memctrl=1, ctrl_size=1 << 30, channels=4,  trit5=True, no_emb16=True),
+    # The FK33's 27B build (trixium_fk33.py --hybrid): the 8 GB HBM as one memory, sixteen 492 MB
+    # windows above the CPU's; 5-trit codes and no int16 embedding table (the 27B is 6.4 GB so).
+    "fk33-hybrid": dict(memctrl=1, ctrl_size=8 << 30, channels=16, trit5=True, no_emb16=True),
 }
 BOARD_CHANNELS = {name: b["channels"] for name, b in BOARDS.items()}
 BOARD_TRIT5    = {name: b["trit5"]    for name, b in BOARDS.items()}
@@ -76,7 +79,7 @@ def board_windows(board, channels, memctrl=None):
         chan_mod = channels//memctrl
         stride   = ddr_chan_stride(BOARDS[board]["ctrl_size"], chan_mod)
         return stride, stride, (chan_mod - 1)*(0x10000//chan_mod)
-    if board == "ti375":
+    if board in ("ti375", "fk33-hybrid"):
         # The target's windows: channel c at HBM_WEIGHT_BASE + c*stride, no bank skew.
         from model.layout import ddr_chan_stride
         stride = ddr_chan_stride(BOARDS[board]["ctrl_size"], channels)
@@ -87,7 +90,7 @@ def board_windows(board, channels, memctrl=None):
 def image_stem(gguf_name):
     """The image name of a GGUF: bonsai-1p7b / -8b / -27b, bonsai2-2b / -4b / -9b (Bonsai 2 small)."""
     if "27B" in gguf_name:
-        return "bonsai-27b"
+        return "bonsai2p5-27b" if "2.5" in gguf_name else "bonsai-27b"
     m = re.search(r"Bonsai-2-(\d+)B", gguf_name)
     if m:
         return f"bonsai2-{m.group(1)}b"
@@ -171,6 +174,10 @@ def cmd_models(args):
             img, _, _ = tinygen.generate(out, channels, cfg=configs[name[:-3] if trit5 else name],
                                          trit5=trit5)
             print(img)
+        # The FK33 hybrid gate's image (trixium_sim.py --board fk33 --hybrid): 27B-shaped.
+        img, _, _ = tinygen.generate(out, 8, cfg=tinygen.BONSAI_TINY_HYBRID_1K, kseg_max=1024,
+                                     trit5=True, emb16=False)
+        print(img)
         return
     import shutil
     from huggingface_hub import hf_hub_download

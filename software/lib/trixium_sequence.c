@@ -116,6 +116,17 @@ int bns_seq_desc_restore(struct bns_seq_descriptor *out, uint32_t src, uint32_t 
     return BNS_SEQ_DESC_OK;
 }
 
+int bns_seq_desc_restore_sum(struct bns_seq_descriptor *out, uint32_t src, uint32_t src2,
+                             uint32_t dst, uint32_t exponents, uint32_t elements,
+                             int32_t adjustment)
+{
+    if (!sp_address(src2, 32) || bns_seq_desc_restore(out, src, dst, exponents, elements,
+                                                      adjustment) != BNS_SEQ_DESC_OK)
+        return BNS_SEQ_DESC_INVALID;
+    out->word[6] = 0x80000000u | src2;
+    return BNS_SEQ_DESC_OK;
+}
+
 /* SiLU (unit 11) */
 /*----------------*/
 

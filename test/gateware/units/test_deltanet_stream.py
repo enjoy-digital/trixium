@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from gateware.units.deltanet_stream import DeltaNetStream, lanes_to_state, reference, state_to_lanes
+from gateware.units.fp32 import ExactFP32Add3
 from gateware.core.core import TriXiumConfig
 
 from common.cluster import SoC, write, IntAdd5, IntMul5
@@ -105,15 +106,17 @@ int main(int argc, char **argv) {{
 '''
 
 
-def build(lanes, rows, cols, sublanes=1):
-    """The compiled unit (cached by key: a hit neither constructs nor converts it)."""
-    top = f"dns_{lanes}_{rows}_{cols}" + (f"_s{sublanes}" if sublanes > 1 else "")
-    return Simulator(lambda: _construct(lanes, rows, cols, sublanes), name=top, key=file_key(__file__, top),
+def build(lanes, rows, cols, sublanes=1, add3=False):
+    """The compiled unit (cached by key: a hit neither constructs nor converts it). add3: on
+    the three-stage adder (ExactFP32Add3)."""
+    top = f"dns_{lanes}_{rows}_{cols}" + (f"_s{sublanes}" if sublanes > 1 else "") + ("_a3" if add3 else "")
+    return Simulator(lambda: _construct(lanes, rows, cols, sublanes, add3), name=top, key=file_key(__file__, top),
                      driver=lambda built: _driver(top, lanes, built["dut"])).binary
 
 
-def _construct(lanes, rows, cols, sublanes=1):
-    dut = DeltaNetStream(lanes=lanes, rows=rows, cols=cols, sublanes=sublanes)
+def _construct(lanes, rows, cols, sublanes=1, add3=False):
+    extra = dict(add_factory=ExactFP32Add3) if add3 else {}
+    dut = DeltaNetStream(lanes=lanes, rows=rows, cols=cols, sublanes=sublanes, **extra)
     sig = {n: getattr(dut, n) for n in ("start", "heads", "table", "zero", "busy", "done", "sp_rd_req",
            "sp_rd_adr", "sp_rd_dat", "sp_wr_req", "sp_wr_adr", "sp_wr_we", "sp_wr_dat", "sp_wr_gnt")}
     for l in range(lanes):
@@ -319,6 +322,29 @@ def test_27b_geometry_under_backpressure(tmp_path, binary27):
     check(got_mem, got_lanes, want_mem, want_states, lanes, rows, cols)
 
 
+@pytest.fixture(scope="module")
+def binary27_s2():
+    return build(16, 128, 128, sublanes=2, add3=True)
+
+
+def test_27b_geometry_two_sublanes_on_the_three_stage_adder(tmp_path, binary27_s2):
+    """The FK33's 16 channels with 2 sub-lanes on ExactFP32Add3 (R = 4 rows per sub-lane, the
+    adder's feedback latency 3 + 1): a 128x128 head per cols*R = 512 clocks, exact."""
+    lanes, rows, cols = 16, 128, 128
+    cycles = {}
+    for heads in (6, 12):
+        mem, states, table, want_mem, want_states = scenario(np.random.default_rng(heads + 100), heads, rows, cols, 2)
+        got_mem, got_lanes, cycles[heads] = run(binary27_s2, tmp_path, mem, states, lanes, heads, table,
+                                                (100, 100, 100))
+        check(got_mem, got_lanes, want_mem, want_states, lanes, rows, cols)
+    per_head = (cycles[12] - cycles[6])/6
+    print("27B geometry, 2 sub-lanes, 3-stage adder:", cycles, "cycles;", per_head, "per head in steady state")
+    assert per_head < 512*1.02, cycles
+    mem, states, table, want_mem, want_states = scenario(np.random.default_rng(13), 5, rows, cols, 5)
+    got_mem, got_lanes, _ = run(binary27_s2, tmp_path, mem, states, lanes, 5, table, (30, 50, 40))
+    check(got_mem, got_lanes, want_mem, want_states, lanes, rows, cols)
+
+
 @pytest.mark.parametrize("pcts,sublanes", [((100, 100, 100), 1), ((40, 60, 50), 1), ((40, 60, 50), 2), ((40, 60, 50), 4)])
 def test_zero_flag_ignores_the_incoming_state(tmp_path_factory, pcts, sublanes):
     """`zero`: the first token's state is +0.0 whatever the DDR holds (NaN, Inf included);
@@ -420,13 +446,20 @@ def test_dnstream_op_through_the_cluster(placement, backend, woff, sublanes):
                                 dstride=woff & 0xFFFFFF).items():
             yield from write(getattr(dut.engine_csr, name), value)
         yield from write(dut.engine_csr.submit, 1)
+        aw_max = 0
         for cycle in range(20000):
             if (yield dut.engine_csr.done_count.status):
                 break
+            for l in range(L):   # the write addresses on the 33-bit port (the model's memory wraps)
+                if (yield dut.models[l].axi.aw.valid):
+                    aw_max = max(aw_max, (yield dut.models[l].axi.aw.addr))
             yield
         else:
             raise AssertionError("op 5 did not complete")
         print("op 5:", cycle, "cycles for", heads, "heads")
+        # A negative offset is signed over the whole address: no carry into bit 32 (4 GB away
+        # on a memory wider than 32 bits, the FK33's HBM).
+        assert 0 < aw_max < offset[-1] + wbase + 32*(max(woff, 0) + wlen), hex(aw_max)
         yield
         for l in range(L):
             got, src = [], []

@@ -944,6 +944,19 @@ BOARDS = {
         efinix_ram=True, attn_sync_operand=True, reader_n_ids=1),
 }
 
+# --hybrid (--board fk33): the FK33's 27B build (trixium_fk33.py --hybrid). Its memory map is one
+# flat memory - the CPU's main_ram at the bottom, a window per engine channel above (chan_mod =
+# the channels), reached by the CPU's port and every engine port alike through the HBM's AXI
+# switch - which is the single-memory model's (the Ti375's); the units are the XCU1525's (the
+# 27B's set, the vector unit for the K-segment sum, an FPU for the CPU's share), the weights
+# 5 trits per byte. The image is 27B-shaped: K-segments and no int16 embedding table.
+FK33_HYBRID = dict(mem="axi1", n_memctrl=1, with_hadamard=True, with_activation_quantize=True,
+    with_projection_restore=True, with_silu=True, with_norm=True, with_conv=True,
+    with_dnstream=True, attn_geometry=(8, 2, 128, 256),
+    unit_options=(("hadamard_lanes", 16), ("silu_ways", 2)), # As trixium_fk33.py --hybrid.
+    cpu_type="vexiiriscv", icache_kb=32, vexii_extra="--with-rvf --with-rvZcbm")
+FK33_HYBRID_IMAGE = "models/tiny/bonsai-tiny-hybrid-1k-kseg-t5-noemb16-n8.img"
+
 # --hybrid (--board ypcb): the YPCB with the hybrid models' units (Ternary-Bonsai-2 2B/4B/9B fit its
 # 4 GB): every scratchpad unit, the DeltaNet and attention streams, and an FPU for the CPU's share
 # of the hybrid forward (the XCU1525's set; the attention stream at the tiny models' geometry), sized
@@ -1039,7 +1052,8 @@ def build_sim(args, board, out_dir):
     if args.ckphase_model:
         soc_kwargs["ckphase_model"] = True
     if args.ddr_readers:
-        assert args.board in ("ypcb", "ti375") and args.pipe_clk_freq, "--ddr-readers: --board ypcb/ti375 with --pipe-clk-freq"
+        assert (args.board in ("ypcb", "ti375") or (args.board == "fk33" and args.hybrid)) and args.pipe_clk_freq, \
+            "--ddr-readers: --board ypcb/ti375 (or fk33 --hybrid) with --pipe-clk-freq"
         soc_kwargs["ddr_readers"] = True
     if args.prefetch:
         soc_kwargs["prefetch"] = args.prefetch
@@ -1073,6 +1087,15 @@ def build_sim(args, board, out_dir):
         soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
                                            if k != "dnstream_options") \
                                      + (("dnstream_options", (("sublanes", args.dn_sublanes),)),)
+    if args.silu_ways and "unit_options" in soc_kwargs:
+        soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
+                                           if k != "silu_ways") + (("silu_ways", args.silu_ways),)
+    if args.reader_slots and "unit_options" in soc_kwargs:
+        soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
+                                           if k != "reader_slots") + (("reader_slots", True),)
+    if args.no_vecunit and "unit_options" in soc_kwargs:
+        soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
+                                           if k != "with_vecunit") + (("with_vecunit", False),)
     if args.vec_fused:
         soc_kwargs["vec_fused"] = True
     if args.ddr_settings:
@@ -1114,7 +1137,7 @@ def build_sim(args, board, out_dir):
 def main():
     parser = argparse.ArgumentParser(description="TriXium Verilator simulation.")
     parser.add_argument("--board",          default="xcu1525", choices=list(BOARDS),               help="Hardware to mirror.")
-    parser.add_argument("--hybrid",         action="store_true",                                   help="--board ypcb: with the hybrid models' units (DeltaNet/attention streams, FWHT, ...; build/sim_ypcb_hybrid).")
+    parser.add_argument("--hybrid",         action="store_true",                                   help="--board ypcb/ti375: with the hybrid models' units (DeltaNet/attention streams, FWHT, ...; build/sim_ypcb_hybrid); --board fk33: the 27B's build (trixium_fk33.py --hybrid; build/sim_fk33_hybrid).")
     parser.add_argument("--image",          default=None,                                          help="BONS image to bake in (default: the board's, DEFAULT_IMAGES).")
     parser.add_argument("--out-dir",        default=None,                                          help="Build directory (default: build/sim_<board>, build/sim_<board>_bt_<image> with --board-timing).")
     parser.add_argument("--board-timing",   action="store_true",                                   help="--board xcu1525: the board's clocks, DDR4 timings/map, CPU and stream geometry (shape-true slices, doc/simulation.md).")
@@ -1130,6 +1153,7 @@ def main():
     parser.add_argument("--bench-toggle",   default=None,                                          help="--bench: console toggle to A/B (resident, silu, dnstream, none; default: resident, none with --board-timing).")
     parser.add_argument("--bench-tokens",   default=2,  type=int,                                  help="--bench: bench N (N+2 forwards).")
     parser.add_argument("--cpu-type",       default=None, choices=["vexriscv", "vexiiriscv"],      help="Override the board's CPU.")
+    parser.add_argument("--vexii-extra",    default="",                                            help="VexiiRiscv arguments added to the board's (ex: the LSU's refill/writeback slots and prefetcher, as a target's --vexii-args).")
     parser.add_argument("--update-repo",    default="no", choices=["no", "recommended", "latest"], help="VexiiRiscv source update policy.")
     parser.add_argument("--trace",          action="store_true",                                   help="Enable FST tracing.")
     parser.add_argument("--hbm-latency",    default=16, type=int,                                  help="--board fk33: HBM model read latency.")
@@ -1150,7 +1174,10 @@ def main():
     parser.add_argument("--port-clk-ratio", default=2.0, type=float,                               help="--board ti375 --ddr-readers: the memory port's clock over sys (2: the AXI at 200 MHz).")
     parser.add_argument("--ddr-readers",    action="store_true",                                   help="--board ypcb: the channel readers in the controllers' ddr domain (reader islands), with --pipe-clk-freq.")
     parser.add_argument("--pipe-clk-freq",  default=0, type=float,                                 help="--board ypcb: the channel pipes' own clock (PipeIsland), 0: the sys clock.")
+    parser.add_argument("--silu-ways",      default=0, type=int,                                   help="--hybrid: unit 11's kernels in lockstep (0: the board's default).")
     parser.add_argument("--dn-sublanes",    default=0, type=int,                                   help="--hybrid: DeltaNet stream sub-lanes per channel (0: the board's default).")
+    parser.add_argument("--reader-slots",   action="store_true",                                   help="--hybrid: the HBM readers reorder in their output RAM (AXIReader slots).")
+    parser.add_argument("--no-vecunit",     action="store_true",                                   help="--hybrid: no vector unit (the restore sums the K-segments).")
     parser.add_argument("--reader-bursts",  default=0, type=int, metavar="N",                     help="16-beat bursts a channel reader keeps outstanding (0: the core's default, 8).")
     parser.add_argument("--vec-fused",      action="store_true",                                   help="Vector unit with the fused clamp/round instructions (TRIXIUM_VEC_FUSED).")
     parser.add_argument("--ckphase-model",  action="store_true",                                   help="--board ypcb: the PHY models behind the K7DDRPHY's CK phase CSRs (calibration test: ddrinit 1).")
@@ -1168,11 +1195,12 @@ def main():
 
     # Everything runs from the repository root (firmware/, models/, build/).
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    fk33_hybrid = args.board == "fk33" and args.hybrid
     if args.image is None:
-        args.image = DEFAULT_IMAGES.get(args.board, DEFAULT_IMAGES["xcu1525"])
-    out_dir      = args.out_dir or (f"build/sim_{args.board}" +
+        args.image = FK33_HYBRID_IMAGE if fk33_hybrid else DEFAULT_IMAGES.get(args.board, DEFAULT_IMAGES["xcu1525"])
+    out_dir      = args.out_dir or (f"build/sim_{args.board}" + ("_hybrid" if fk33_hybrid else "") +
                                     ("" if args.random_init is None else f"_ri{args.random_init}"))
-    board        = dict(BOARDS[args.board])
+    board        = dict(FK33_HYBRID if fk33_hybrid else BOARDS[args.board])
     if args.board_timing:
         if args.board != "xcu1525":
             parser.error("--board-timing is the XCU1525's (DDR4).")
@@ -1184,13 +1212,15 @@ def main():
             parser.error(f"--board-timing: the board has {board['engine_channels']} engine "
                          f"channels, the image {n_channels}.")
     gateware_dir = os.path.join(out_dir, "gateware")
-    if args.hybrid:
+    if args.hybrid and not fk33_hybrid:
         if args.board not in ("ypcb", "ti375"):
-            parser.error("--hybrid is the YPCB's and the Ti375's (the XCU1525 has every unit already).")
+            parser.error("--hybrid is the YPCB's, the Ti375's and the FK33's (the XCU1525 has every unit already).")
         board.update(LITE_UNITS if args.profile == "lite" else HYBRID_UNITS,
                      vexii_extra=board["vexii_extra"] + " --with-rvf")
         if args.with_softmax:
             board.update(with_softmax=True)
+    if fk33_hybrid and args.with_softmax:
+        board.update(with_softmax=True)       # trixium_fk33.py --hybrid --with-softmax
     if args.memctrl:
         assert args.board == "ypcb", "--memctrl: --board ypcb"
         board["n_memctrl"] = args.memctrl
@@ -1202,6 +1232,8 @@ def main():
         board.update(attn_int8=True)
     if args.cpu_type is not None:
         board.update(cpu_type=args.cpu_type, icache_kb=0, vexii_extra="")
+    if args.vexii_extra:
+        board.update(vexii_extra=(board.get("vexii_extra", "") + " " + args.vexii_extra).strip())
     if args.bench_toggle is None:
         args.bench_toggle = "none" if args.board_timing else "resident"
 

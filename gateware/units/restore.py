@@ -147,7 +147,8 @@ class I32ToFp32Scaled(LiteXModule):
 
 RESTORE_COMMAND = [("src", 24), ("dst", 24), ("exponents", 24),
                    ("elements", 16), ("adjustment", 32),
-                   ("protect_start", 24), ("protect_end", 24)]
+                   ("protect_start", 24), ("protect_end", 24),
+                   ("sum", 1), ("src2", 24)]  # ABI 1.1: restore(src + src2), wrapping int32.
 
 class ProjectionRestoreScratchpad(LiteXModule):
     """Read resident signed e8, then restore int32 -> FP32 with exponent e8+R-B.
@@ -171,8 +172,11 @@ class ProjectionRestoreScratchpad(LiteXModule):
     final exponent, 4 FP32 result overflow, 5 response credit/internal conversion,
     6 protected output. Any failure stays busy until cancel/reset; all partial
     output is invalid. done publishes success only after all accepted writes
-    and a drain cycle. This client does not combine K-segments or publish a
-    model result. The sequencer supplies exclusive ownership and the protected
+    and a drain cycle. With ``sum`` (ABI 1.1) it restores src + src2 instead,
+    the wrapping int32 sum of two K-segment partials (the vector unit's
+    PROG_REDUCE_ACC), reading the two beats in turn: src2 is 32-byte aligned,
+    in bounds, and may not overlap dst (src may still be dst). It does not
+    publish a model result. The sequencer supplies exclusive ownership and the protected
     descriptor-list interval through the shared integration.
     """
     def __init__(self, scratchpad_size=256*1024):
@@ -194,7 +198,7 @@ class ProjectionRestoreScratchpad(LiteXModule):
 
         # Submodules: converter, read-response FIFO, argmax tracker.
         self.restore   = restore   = I32ToFp32Scaled()
-        self.responses = responses = ResetInserter()(SyncFIFO(width=258, depth=2))
+        self.responses = responses = ResetInserter()(SyncFIFO(width=259, depth=2))
         # The greedy argmax of everything this unit writes, across commands, until
         # argmax_clear (the sequencer's list start): the LM head's token without the CPU
         # reading the logits back (the firmware loop's semantics, see FP32ArgmaxTracker).
@@ -209,8 +213,8 @@ class ProjectionRestoreScratchpad(LiteXModule):
         # The command and its beat count are reset-less: loaded on accept, read from VALIDATE on.
         captured = {name: Signal(width, reset_less=True) for name, width in RESTORE_COMMAND}
         count = Signal(14, reset_less=True)
-        issued, retired = Signal(14), Signal(14)
-        ends = {name: Signal(64) for name in ("src", "dst", "exponents")}
+        issued, retired = Signal(15), Signal(14)   # issued: reads, two per beat with sum.
+        ends = {name: Signal(64) for name in ("src", "src2", "dst", "exponents")}
         geometry_bad, bounds_bad, overlap_bad, protected_bad = (Signal() for _ in range(4))
 
         def overlap(a, b):
@@ -218,16 +222,19 @@ class ProjectionRestoreScratchpad(LiteXModule):
 
         self.comb += [
             ends["src"].eq(captured["src"] + (count << 5)),
+            ends["src2"].eq(captured["src2"] + (count << 5)),
             ends["dst"].eq(captured["dst"] + (count << 5)),
             ends["exponents"].eq(captured["exponents"] + C(32, 25)),
             geometry_bad.eq((captured["elements"] == 0) | (captured["src"][:5] != 0) |
                 (captured["dst"][:5] != 0) | (captured["exponents"][:5] != 0) |
+                (captured["sum"] & (captured["src2"][:5] != 0)) |
                 (captured["protect_start"] > captured["protect_end"])),
             bounds_bad.eq((ends["src"] > scratchpad_size) | (ends["dst"] > scratchpad_size) |
                 (ends["exponents"] > scratchpad_size) |
+                (captured["sum"] & (ends["src2"] > scratchpad_size)) |
                 (captured["protect_end"] > scratchpad_size)),
             overlap_bad.eq((overlap("src", "dst") & (captured["src"] != captured["dst"])) |
-                overlap("dst", "exponents")),
+                overlap("dst", "exponents") | (captured["sum"] & overlap("src2", "dst"))),
             protected_bad.eq((captured["protect_start"] != captured["protect_end"]) &
                 (captured["dst"] < captured["protect_end"]) &
                 (captured["protect_start"] < ends["dst"])),
@@ -243,8 +250,17 @@ class ProjectionRestoreScratchpad(LiteXModule):
         # Datapath: scratchpad reads -> response FIFO -> converter -> masked writes + argmax.
         active, clear, read_pending = Signal(), Signal(), Signal()
         read_first, read_last = Signal(reset_less=True), Signal(reset_less=True) # (read_pending)
+        read_half = Signal(reset_less=True)  # sum: the src beat of a pair (held in `partial`).
         pop, credit_error, conversion_error, overflow, failed, written = (
             Signal() for _ in range(6))
+        hold = Signal()                      # sum: the response is the pair's src beat.
+        partial = Signal(256, reset_less=True)
+        reads = Signal(15)
+        beat = Signal(14)
+        self.comb += [
+            reads.eq(Mux(captured["sum"], count << 1, count)),
+            beat.eq(Mux(captured["sum"], issued[1:], issued)),
+        ]
         reserved = Signal(3)
         tail = captured["elements"][:3]
         mask = Signal(8)
@@ -253,11 +269,13 @@ class ProjectionRestoreScratchpad(LiteXModule):
             active.eq((state == RUN) | (state == DRAIN)), clear.eq(self.cancel | ~active),
             restore.cancel.eq(clear), responses.reset.eq(clear),
             responses.we.eq(read_pending & active & ~self.cancel),
-            responses.din.eq(Cat(self.sp_rd_dat, read_first, read_last)),
-            restore.sink.valid.eq(responses.readable & active & ~self.cancel),
+            responses.din.eq(Cat(self.sp_rd_dat, read_first, read_last, read_half)),
+            hold.eq(responses.readable & active & ~self.cancel & responses.dout[258]),
+            restore.sink.valid.eq(responses.readable & active & ~self.cancel &
+                                  ~responses.dout[258]),
             restore.sink.exponent.eq(self.exponent), restore.sink.first.eq(responses.dout[256]),
             restore.sink.last.eq(responses.dout[257]),
-            pop.eq(restore.sink.valid & restore.sink.ready), responses.re.eq(pop),
+            pop.eq(restore.sink.valid & restore.sink.ready), responses.re.eq(pop | hold),
             reserved.eq(responses.level + read_pending),
             # Error detection does not depend on downstream ready/grant, avoiding
             # a credit/pop -> failure -> write request combinational feedback.
@@ -266,9 +284,10 @@ class ProjectionRestoreScratchpad(LiteXModule):
             overflow.eq(restore.source.valid & (restore.source.error[:8] != 0)),
             failed.eq(active & (credit_error | conversion_error | overflow)),
             self.sp_rd_req.eq(~self.cancel & ~failed & ((state == META_REQ) |
-                ((state == RUN) & ((reserved < 2) | pop)))),
+                ((state == RUN) & ((reserved < 2) | pop | hold)))),
             self.sp_rd_adr.eq(Mux(state == META_REQ, captured["exponents"] >> 5,
-                                   (captured["src"] >> 5) + issued)),
+                Mux(captured["sum"] & issued[0], captured["src2"] >> 5, captured["src"] >> 5)
+                + beat)),
             mask.eq(Mux(restore.source.last & (tail != 0), (C(1, 9) << tail) - 1, 255)),
             self.sp_wr_req.eq(active & restore.source.valid & ~failed & ~self.cancel),
             self.sp_wr_adr.eq((captured["dst"] >> 5) + retired),
@@ -278,13 +297,19 @@ class ProjectionRestoreScratchpad(LiteXModule):
             argmax.clear.eq(self.argmax_clear),
             argmax.valid.eq(written), argmax.data.eq(restore.source.data), argmax.mask.eq(mask),
         ]
+        self.sync += If(hold, partial.eq(responses.dout[:256]))
         for lane in range(8):
-            self.comb += restore.sink.data[32*lane:32*(lane+1)].eq(
-                Mux(responses.dout[257] & (tail != 0) & (tail <= lane), 0,
-                    responses.dout[32*lane:32*(lane+1)]))
+            word = Signal(32)
+            self.comb += [
+                word.eq(responses.dout[32*lane:32*(lane+1)] +
+                        Mux(captured["sum"], partial[32*lane:32*(lane+1)], 0)),
+                restore.sink.data[32*lane:32*(lane+1)].eq(
+                    Mux(responses.dout[257] & (tail != 0) & (tail <= lane), 0, word)),
+            ]
         self.sync += If(clear, read_pending.eq(0)).Else(
             read_pending.eq(self.sp_rd_req),
-            If(self.sp_rd_req, read_first.eq(issued == 0), read_last.eq(issued == count - 1)))
+            If(self.sp_rd_req, read_first.eq(beat == 0), read_last.eq(beat == count - 1),
+                read_half.eq(captured["sum"] & ~issued[0] & (state == RUN))))
         # Control.
         self.sync += If(self.cancel,
             state.eq(IDLE), self.error.eq(0), self.done.eq(0),
@@ -293,7 +318,7 @@ class ProjectionRestoreScratchpad(LiteXModule):
             self.done.eq(0),
             If(self.sp_rd_req, self.read_beats.eq(self.read_beats + 1)),
             If(self.sp_rd_req & active, issued.eq(issued + 1),
-                If(issued == count - 1, state.eq(DRAIN))),
+                If(issued == reads - 1, state.eq(DRAIN))),
             If(written, retired.eq(retired + 1), self.output_beats.eq(self.output_beats + 1),
                 If(restore.source.last, state.eq(FINISH))),
             Case(state, {

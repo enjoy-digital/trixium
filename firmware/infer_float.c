@@ -316,8 +316,7 @@ void infer_matvec_f_rotated_quantized(const struct bons_entry *e, int e8, float 
         matvec_engine_rows(seg, 0, seg->rows/n_ch, k ? SP_YU : SP_Y);
         if (k) {
             perf_enter(OP_NORM_I32);
-            int32_t a[4] = {SP_Y, SP_YU, SP_Y, (int32_t)((e->rows + 7)/8)};
-            vec_run(PROG_REDUCE_ACC, a, 4);
+            vec_reduce_acc(SP_Y, SP_YU, SP_Y, (e->rows + 7)/8);
             perf_exit(OP_NORM_I32);
         }
         c0 += seg->cols;
@@ -388,8 +387,7 @@ void infer_matvec_f(const struct bons_entry *e, const float *src, float *dst)
             matvec_engine_rows(seg, 0, seg->rows/n_ch, k ? SP_YU : SP_Y);
             if (k) {
                 perf_enter(OP_NORM_I32);
-                int32_t a[4] = {SP_Y, SP_YU, SP_Y, (int32_t)((e->rows + 7)/8)};
-                vec_run(PROG_REDUCE_ACC, a, 4);
+                vec_reduce_acc(SP_Y, SP_YU, SP_Y, (e->rows + 7)/8);
                 perf_exit(OP_NORM_I32);
             }
             c0 += seg->cols;

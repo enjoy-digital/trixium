@@ -78,6 +78,11 @@ int bns_seq_desc_requantize(struct bns_seq_descriptor *out, uint32_t src, uint32
 /* ABI 1: int32 -> FP32 using resident e8 + (R-B). */
 int bns_seq_desc_restore(struct bns_seq_descriptor *out, uint32_t src, uint32_t dst,
                          uint32_t exponents, uint32_t elements, int32_t adjustment);
+/* ABI 1.1: restore the wrapping int32 sum src + src2 (two K-segment partials, the vector
+   unit's PROG_REDUCE_ACC); src2 may not overlap dst. */
+int bns_seq_desc_restore_sum(struct bns_seq_descriptor *out, uint32_t src, uint32_t src2,
+                             uint32_t dst, uint32_t exponents, uint32_t elements,
+                             int32_t adjustment);
 
 /* SiLU (unit 11) */
 /*----------------*/

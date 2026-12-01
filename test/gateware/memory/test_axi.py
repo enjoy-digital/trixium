@@ -226,10 +226,11 @@ def test_hbm_model_flags_axlen_overflow():
 class _ReaderIDDUT(Module):
     """The reader on an HBMChannelModel (backend "migen") or its compiled stand-in (the C++
     AXI slave's reorder server, common.verilator.ChannelModel)."""
-    def __init__(self, latency, stall_rate, init_bytes, n_ids, reorder_ids, backend="migen"):
+    def __init__(self, latency, stall_rate, init_bytes, n_ids, reorder_ids, backend="migen",
+                 slots=False):
         axi = AXIInterface(data_width=256, address_width=33, id_width=6)
         self.submodules.reader = AXIReader(axi, burst_beats=16, fifo_depth=64,
-                                                 n_ids=n_ids)
+                                                 n_ids=n_ids, slots=slots)
         self.backend = backend
         model = HBMChannelModel(axi, size=MEM_SIZE, init=words_from_bytes(init_bytes),
             latency=latency, stall_rate=stall_rate, reorder_ids=reorder_ids) if backend == "migen" else \
@@ -239,12 +240,13 @@ class _ReaderIDDUT(Module):
             self.submodules.model = model
         self.model = model
 
-def _run_id_case(latency, stall_rate, n_ids, reorder_ids, seed, backpressure=False, backend="verilator"):
+def _run_id_case(latency, stall_rate, n_ids, reorder_ids, seed, backpressure=False, backend="verilator",
+                 slots=False, n_cmds=6):
     data = _pattern_bytes(seed)
-    dut  = _ReaderIDDUT(latency, stall_rate, data, n_ids, reorder_ids, backend)
+    dut  = _ReaderIDDUT(latency, stall_rate, data, n_ids, reorder_ids, backend, slots)
     rng  = random.Random(seed)
     cmds = []
-    for _ in range(6):
+    for _ in range(n_cmds):
         nbeats = rng.randrange(1, 70)
         addr   = 32*rng.randrange(0, MEM_SIZE//32 - nbeats)
         cmds.append((addr, nbeats))
@@ -286,18 +288,31 @@ def _run_id_case(latency, stall_rate, n_ids, reorder_ids, seed, backpressure=Fal
     assert received == exp, "beat/last sequence mismatch"
     return cycles[0], sum(n for _, n in cmds)
 
-def test_reader_multi_id_correct_under_reorder():
+@pytest.mark.parametrize("slots", [False, True])
+def test_reader_multi_id_correct_under_reorder(slots):
     # Byte-exact and last-exact through cross-ID response shuffling, at several latencies
     # and with stall + backpressure jitter.
     for latency, stall, bp, seed in [(8, 0, False, 1), (40, 0, False, 2),
                                      (40, 4, True, 3), (64, 2, False, 4)]:
-        _run_id_case(latency, stall, 4, 4, seed, bp)
+        _run_id_case(latency, stall, 4, 4, seed, bp, slots=slots)
 
+@pytest.mark.parametrize("slots", [False, True])
 @pytest.mark.parametrize("backend", ["verilator", pytest.param("migen", marks=pytest.mark.slow)])
-def test_reader_multi_id_correct_on_inorder_model(backend):
+def test_reader_multi_id_correct_on_inorder_model(backend, slots):
     # The same reader against the legacy in-order model (reorder off): drain order and
     # tags must be identical - covers HBM controllers that happen not to interleave.
-    _run_id_case(24, 2, 4, 0, 5, backend=backend)
+    _run_id_case(24, 2, 4, 0, 5, backend=backend, slots=slots)
+
+@pytest.mark.parametrize("n_ids", [2, 4, 8])
+def test_reader_slots_long_stress_and_rate(n_ids):
+    # slots: many commands through a 64-slot RAM (it wraps dozens of times), cross-ID
+    # shuffling, stalls and back-pressure; exact beats and tags, and no slower than the
+    # landing FIFOs on the same stream.
+    for latency, stall, bp, seed in [(40, 3, True, 11), (8, 0, False, 12), (64, 1, True, 13)]:
+        _run_id_case(latency, stall, n_ids, 4, seed, bp, slots=True, n_cmds=40)
+    c_f, beats = _run_id_case(40, 0, n_ids, 4, 14, slots=False, n_cmds=30)
+    c_s, _     = _run_id_case(40, 0, n_ids, 4, 14, slots=True,  n_cmds=30)
+    assert c_s <= c_f*1.02 + 8, f"slots slower: {c_s} vs {c_f} cycles for {beats} beats"
 
 def test_reader_single_id_slow_multi_id_fast_under_reorder():
     # The performance claim itself. Same command stream, same model: the single-ID reader

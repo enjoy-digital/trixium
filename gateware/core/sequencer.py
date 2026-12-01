@@ -68,7 +68,8 @@ Descriptor: 64 bytes = 2 scratchpad beats, 16 little-endian words.
            w7..w15 zero. See doc/units.md.
   restore: Optional unit 8, serialized; w0 exactly 8, w1 int32 src, w2 FP32 dst,
            w3 resident exponent beat, w4 elements, w5 signed adjustment (R-B),
-           w6..w15 zero. See doc/units.md.
+           w6 0, or (ABI 1.1) 1 << 31 | src2: restore the wrapping int32 sum src + src2
+           (two K-segment partials), w7..w15 zero. See doc/units.md.
   silu:   Optional unit 11 (ABI 1.1), serialized; w0 exactly 11, w1 FP32 gate src, w2
           FP32 multiplier src, w3 dst (== w1 or disjoint), w4 fixup bitmap, w5 elements,
           w6 op (bit0: 0 RUN, 1 LOAD tables from w1) | unit_m << 1 (m = 1.0, w2 unused)
@@ -168,7 +169,7 @@ class Sequencer(LiteXModule):
             self.projection_restore_cmd    = stream.Endpoint(RESTORE_COMMAND)
             self.projection_restore_done   = Signal()
             self.projection_restore_failed = Signal(8)
-            self.projection_restore_abi    = CSRStatus(32, reset=0x00010000, description="ABI version (16.16).")
+            self.projection_restore_abi    = CSRStatus(32, reset=0x00010001, description="ABI version (16.16).")
             self.projection_restore_error  = CSRStatus(32, description=
                 "Sticky until cluster reset: bit0 list bounds/alignment, bit1 malformed "
                 "descriptor, bits8..15 restoration-client error (bit14 protects the full "
@@ -390,8 +391,9 @@ class Sequencer(LiteXModule):
             self.comb += [
                 malformed.eq((w0u != 8) | (w(0, 1)[24:] != 0) | (w(0, 2)[24:] != 0) |
                     (w(0, 3)[24:] != 0) | (w(0, 4)[16:] != 0) |
-                    (w(0, 6) != 0) | (w(0, 7) != 0) | (d1 != 0)),
+                    ((w(0, 6) != 0) & (w(0, 6)[24:] != 0x80)) | (w(0, 7) != 0) | (d1 != 0)),
                 command.src.eq(w(0, 1)[:24]), command.dst.eq(w(0, 2)[:24]),
+                command.sum.eq(w(0, 6)[31]), command.src2.eq(w(0, 6)[:24]),
                 command.exponents.eq(w(0, 3)[:24]), command.elements.eq(w(0, 4)[:16]),
                 command.adjustment.eq(w(0, 5)),
                 command.protect_start.eq(list_base), command.protect_end.eq(list_end),

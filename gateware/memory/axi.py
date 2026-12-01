@@ -53,12 +53,21 @@ class AXIReader(LiteXModule):
     the reader then waits forever for beats 17..64 of each burst (a permanent stall after
     the first bursts of the first fetch).
 
+    **slots** (n_ids > 1): no per-ID landing FIFOs. Each burst takes a contiguous range of the
+    output RAM's slots when its AR is issued (the credits already reserve them), its R beats
+    are written straight to their slots, and the output reads the slots in issue order, as far
+    as the head burst's beats have landed. Same beats, same order, same credits; the
+    n_ids x (max_bursts/n_ids x burst_beats) x 257-bit landing FIFOs (LUT RAM) and their
+    n_ids:1 data mux are gone (~1k LUTs a reader). fifo_depth must be a power of two.
+
     Perf counters (free-running Signals, aggregated at the engine level): total beats
     delivered, AR stall cycles (command issued but not accepted), R stall cycles (R valid,
     FIFO not ready - should stay 0 thanks to crediting).
     """
-    def __init__(self, axi, burst_beats=16, fifo_depth=512, n_ids=1, max_bursts=8):
+    def __init__(self, axi, burst_beats=16, fifo_depth=512, n_ids=1, max_bursts=8, slots=False):
         assert axi.data_width == 256
+        slots = slots and n_ids > 1
+        assert not slots or (fifo_depth & (fifo_depth - 1)) == 0
         assert 1 <= burst_beats <= 16, "AXI3 AxLEN is 4 bits: bursts are capped at 16 beats"
         assert n_ids in (1, 2, 4, 8)
         assert max_bursts % n_ids == 0
@@ -117,7 +126,11 @@ class AXIReader(LiteXModule):
 
         # Per-burst info in issue order (which ID it went out on, last burst of command?).
         idbits = max(1, log2_int(n_ids)) if n_ids > 1 else 1
-        info = stream.SyncFIFO([("cmd_last", 1), ("bid", idbits)], max_bursts)
+        sb, lb = log2_int(fifo_depth, need_pow2=False), (burst_beats - 1).bit_length() + 1
+        burst_info = [("cmd_last", 1), ("bid", idbits)]
+        if slots:
+            burst_info += [("base", sb), ("blen", lb)]   # The burst's first slot, its beats.
+        info = stream.SyncFIFO(burst_info, max_bursts)
         self += info
 
         id_rr = Signal(idbits)
@@ -132,6 +145,10 @@ class AXIReader(LiteXModule):
             info.sink.cmd_last.eq(beats_left == burst_len),
             info.sink.bid.eq(id_rr if n_ids > 1 else 0),
         ]
+        if slots:
+            alloc = Signal(sb)                           # The next burst's first slot.
+            self.comb += [info.sink.base.eq(alloc), info.sink.blen.eq(burst_len)]
+            self.sync += If(axi.ar.valid & axi.ar.ready, alloc.eq(alloc + burst_len))
         if n_ids > 1:
             self.sync += If(axi.ar.valid & axi.ar.ready, id_rr.eq(id_rr + 1))
         self.sync += [
@@ -185,6 +202,45 @@ class AXIReader(LiteXModule):
             )
         ]
 
+        if slots:
+            self._slots(axi, info, r_valid, r_data, r_last, r_id, r_ready, source, n_ids,
+                        max_bursts, fifo_depth, sb, lb)
+        else:
+            self._fifos(info, r_valid, r_data, r_last, r_id, r_ready, source, n_ids,
+                        max_bursts, burst_beats, fifo_depth)
+
+        # Credits: +burst_len on AR fire, -1 per beat delivered to the consumer.
+        ar_fire  = Signal()
+        out_fire = Signal()
+        self.comb += [
+            ar_fire.eq(axi.ar.valid & axi.ar.ready),
+            out_fire.eq(source.valid & source.ready),
+        ]
+        self.sync += [
+            reserved.eq(reserved + Mux(ar_fire, burst_len, 0) - Mux(out_fire, 1, 0)),
+        ]
+
+        # Perf counters ----------------------------------------------------------------------------
+        # The events are registered first (the counts lag a cycle): ar.valid comes out of the
+        # address/length compares, a carry chain on its own, ahead of the 32-bit incrementer.
+        ev_beat     = Signal()
+        ev_ar_stall = Signal()
+        ev_r_stall  = Signal()
+        self.sync += [
+            ev_beat.eq(out_fire),
+            ev_ar_stall.eq(axi.ar.valid & ~axi.ar.ready),
+            ev_r_stall.eq(axi.r.valid & ~axi.r.ready),
+            If(ev_beat,     self.total_beats.eq(self.total_beats + 1)),
+            If(ev_ar_stall, self.ar_stalls.eq(self.ar_stalls + 1)),
+            If(ev_r_stall,  self.r_stalls.eq(self.r_stalls + 1)),
+        ]
+
+        # Idle (all issued data consumed, no command in flight).
+        self.idle = Signal()
+        self.comb += self.idle.eq(~active & (reserved == 0) & ~source.valid)
+
+    def _fifos(self, info, r_valid, r_data, r_last, r_id, r_ready, source, n_ids, max_bursts,
+               burst_beats, fifo_depth):
         # Data FIFO --------------------------------------------------------------------------------
         fifo = stream.SyncFIFO([("data", 256)], fifo_depth, buffered=True)
         self += fifo
@@ -233,35 +289,71 @@ class AXIReader(LiteXModule):
             for i, p in enumerate(perid):
                 self.comb += p.source.ready.eq(drain_fire & (sel == i))
 
-        # Credits: +burst_len on AR fire, -1 per beat delivered to the consumer.
-        ar_fire  = Signal()
-        out_fire = Signal()
+    def _slots(self, axi, info, r_valid, r_data, r_last, r_id, r_ready, source, n_ids,
+               max_bursts, fifo_depth, sb, lb):
+        # Output RAM, written at slots, read in issue order ----------------------------------------
+        mem = Memory(257, fifo_depth, name="slots")      # data, command-last.
+        wp  = mem.get_port(write_capable=True)
+        rp  = mem.get_port(has_re=True)
+        self.specials += mem, wp, rp
+
+        # Write side: per ID, the issued bursts not yet fully written (oldest first) and the
+        # beats written of the oldest. R data is in order within an ID, so a beat belongs to
+        # its ID's oldest unwritten burst. Credits reserved its slot: never back-pressured.
+        wq = [stream.SyncFIFO([("base", sb), ("cmd_last", 1)], max_bursts//n_ids)
+              for _ in range(n_ids)]
+        self.submodules += wq
+        wcnt = Array(Signal(lb, name=f"slots_wcnt{i}") for i in range(n_ids))
+        ar_fire = Signal()
+        self.comb += ar_fire.eq(axi.ar.valid & axi.ar.ready)
+        for i, q in enumerate(wq):
+            self.comb += [
+                q.sink.valid.eq(ar_fire & (info.sink.bid == i)),
+                q.sink.base.eq(info.sink.base), q.sink.cmd_last.eq(info.sink.cmd_last),
+                q.source.ready.eq(r_valid & r_last & (r_id == i)),
+            ]
+        w_base = Array(q.source.base for q in wq)[r_id]
+        w_cl   = Array(q.source.cmd_last for q in wq)[r_id]
+        w_slot = Signal(sb)
         self.comb += [
-            ar_fire.eq(axi.ar.valid & axi.ar.ready),
-            out_fire.eq(source.valid & source.ready),
+            r_ready.eq(1),
+            w_slot.eq(w_base + wcnt[r_id]),
+            wp.adr.eq(w_slot), wp.dat_w.eq(Cat(r_data, r_last & w_cl)), wp.we.eq(r_valid),
+        ]
+        self.sync += If(r_valid,
+            If(r_last, wcnt[r_id].eq(0)).Else(wcnt[r_id].eq(wcnt[r_id] + 1)))
+
+        # Read side: the head burst (issue order) is its ID's oldest unwritten one until fully
+        # written (then gone from that ID's queue); its landed beats are that ID's wcnt.
+        head = Signal(sb)
+        rcnt = Signal(lb)
+        b    = info.source.bid
+        hb_writing, avail = Signal(), Signal()
+        self.comb += [
+            hb_writing.eq(Array(q.source.valid for q in wq)[b] &
+                          (Array(q.source.base for q in wq)[b] == info.source.base)),
+            avail.eq(info.source.valid & (~hb_writing | (rcnt < wcnt[b]))),
+        ]
+        # The RAM's read register (held by re) as a one-deep stage, then a pipeline stage.
+        o_valid, o_ready, rd = Signal(), Signal(), Signal()
+        out = stream.PipeValid([("data", 256)])
+        self.submodules += out
+        self.comb += [
+            rd.eq(avail & (~o_valid | o_ready)),
+            rp.adr.eq(head), rp.re.eq(rd),
+            info.source.ready.eq(rd & (rcnt == info.source.blen - 1)),
+            out.sink.valid.eq(o_valid), o_ready.eq(out.sink.ready),
+            out.sink.data.eq(rp.dat_r[:256]), out.sink.last.eq(rp.dat_r[256]),
+            out.source.connect(source),
         ]
         self.sync += [
-            reserved.eq(reserved + Mux(ar_fire, burst_len, 0) - Mux(out_fire, 1, 0)),
+            If(rd,
+                head.eq(head + 1),
+                If(rcnt == info.source.blen - 1, rcnt.eq(0)).Else(rcnt.eq(rcnt + 1)),
+            ),
+            o_valid.eq(rd | (o_valid & ~o_ready)),
         ]
 
-        # Perf counters ----------------------------------------------------------------------------
-        # The events are registered first (the counts lag a cycle): ar.valid comes out of the
-        # address/length compares, a carry chain on its own, ahead of the 32-bit incrementer.
-        ev_beat     = Signal()
-        ev_ar_stall = Signal()
-        ev_r_stall  = Signal()
-        self.sync += [
-            ev_beat.eq(out_fire),
-            ev_ar_stall.eq(axi.ar.valid & ~axi.ar.ready),
-            ev_r_stall.eq(axi.r.valid & ~axi.r.ready),
-            If(ev_beat,     self.total_beats.eq(self.total_beats + 1)),
-            If(ev_ar_stall, self.ar_stalls.eq(self.ar_stalls + 1)),
-            If(ev_r_stall,  self.r_stalls.eq(self.r_stalls + 1)),
-        ]
-
-        # Idle (all issued data consumed, no command in flight).
-        self.idle = Signal()
-        self.comb += self.idle.eq(~active & (reserved == 0) & ~source.valid)
 
 # AXIWriter ----------------------------------------------------------------------------------------
 

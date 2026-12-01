@@ -36,6 +36,7 @@ from gateware.core.island import PipeIsland
 from gateware.core.reader_island import ReaderIsland
 from gateware.core.trit5 import Trit5Unpacker
 from gateware.units.deltanet_stream import DeltaNetStream
+from gateware.units.fp32 import ExactFP32Add, ExactFP32Add3
 from gateware.units.attention_stream import AttentionStream
 from gateware.units.attention_i8 import AttentionStreamI8
 
@@ -171,7 +172,7 @@ class MatVecEngine(LiteXModule):
     """N-channel matvec engine: one AXIReader + ChannelPipe per memory channel (see module doc)."""
     def __init__(self, scratchpad, hbm_axis, xbuf_groups=96, vecunit=None, seq=None,
                  chan_stride=0, chan_mod=0, chan_skew=0, dnstream=False, attnstream=False,
-                 trit5=False, prefetch=False, reader_fifo_depth=512, reader_max_bursts=8, reader_n_ids=4,
+                 trit5=False, prefetch=False, reader_fifo_depth=512, reader_max_bursts=8, reader_n_ids=4, reader_slots=False,
                  axpy=True, pipe_cd=None, readers_cd=None, read_axis=None, nrows=1):
         # nrows: activation rows per weight beat (doc/plan-multirow.md): ChannelPipe(nrows) in
         # every channel and the command's `nr` (rows used - 1, < nrows) / `xstride` fields.
@@ -312,6 +313,11 @@ class MatVecEngine(LiteXModule):
             # dnstream=True: the 27B geometry on the exact operators; a dict overrides the
             # unit's arguments (tests: a small geometry on integer operators).
             opts = dict(dnstream) if isinstance(dnstream, (dict, tuple)) else {}
+            # Sub-lanes leaving fewer rows per (sub)lane than the five-stage adder's feedback
+            # needs (the 27B's 16 channels x 2: R = 4) run on the three-stage one.
+            R = opts.get("rows", 128)//(len(hbm_axis)*opts.get("sublanes", 1))
+            if "add_factory" not in opts and R < ExactFP32Add.latency + 1:
+                opts["add_factory"] = ExactFP32Add3
             self.dnstream = dn = DeltaNetStream(
                 lanes=len(hbm_axis), adr_bits=len(scratchpad.fill.adr), **opts)
             self.mstore_cmd  = stream.Endpoint([("addr", 33), ("len", 24)])
@@ -364,7 +370,7 @@ class MatVecEngine(LiteXModule):
                 # The reader in the memory's domain, the pipe island fed from there; the engine
                 # sees the FETCH / DeltaNet / attention beats (`source`) and steers by two levels.
                 reader = ReaderIsland(readers_cd, read_axis[i], n_ids=reader_n_ids, fifo_depth=reader_fifo_depth,
-                                      max_bursts=reader_max_bursts)
+                                      max_bursts=reader_max_bursts, slots=reader_slots)
                 pipe = PipeIsland(pipe_cd, in_cd=readers_cd, trit5=trit5, xbuf_groups=xbuf_groups,
                                   chan_id=i, n_channels=n, axpy=axpy, nrows=nrows)
                 setattr(self, f"reader{i}", reader)
@@ -410,7 +416,7 @@ class MatVecEngine(LiteXModule):
             # burst per round trip); round-robin ARIDs let it pipeline. 1 where responses must
             # come back in AR order (reader_n_ids, TriXiumConfig).
             reader = AXIReader(axi, n_ids=reader_n_ids, fifo_depth=reader_fifo_depth,
-                               max_bursts=reader_max_bursts)
+                               max_bursts=reader_max_bursts, slots=reader_slots)
             # pipe_cd: the pipes in their own, faster clock domain (gateware/core/island.py).
             if pipe_cd:
                 # The island holds the unpacker too (its output rate is the island's input).
@@ -1361,8 +1367,10 @@ class MatVecEngine(LiteXModule):
             fsm.act("DN_CMD",
                 self.busy.eq(1),
                 self.mstore_cmd.valid.eq(1),
+                # dstride sign-extended to the command's 33 bits: with 32, a negative offset
+                # carries into bit 32 (4 GB away on a memory wider than 32 bits: the FK33's HBM).
                 self.mstore_cmd.addr.eq(cmd_r["wbase"] + Cat(Replicate(0, 5), cmd_r["dstride"],
-                    Replicate(cmd_r["dstride"][23], 3))),
+                    Replicate(cmd_r["dstride"][23], 4))),
                 self.mstore_cmd.len.eq(cmd_r["wlen"]),
                 If(self.mstore_cmd.ready, NextState("ISSUE")),
             )

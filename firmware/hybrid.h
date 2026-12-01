@@ -16,6 +16,7 @@
 
 int  hybrid_present(void);                       // The loaded image is a hybrid (BONS v3 fields).
 int  hybrid_init(void);                          // After the header checks; 0 on success.
+void hybrid_dntest(int rows, int mode);          // Console `dntest`: the DeltaNet stream op alone.
 void hybrid_reset(void);                         // New generation: states and position to zero.
 int  hybrid_pos(void);                           // Positions processed since the reset.
 int  hybrid_context_capacity(void);              // Actual KV allocation after heap-fit reduction.

@@ -192,6 +192,7 @@ def main():
     parser.add_argument("--slice",     default=None, choices=list(SLICE_OF), help="A shape-true slice (real widths, few layers).")
     parser.add_argument("--trit5",     action="store_true",    help="Streamed ternary weights 5 trits per byte (KIND_TERNARY5).")
     parser.add_argument("--vocab",     default=None, type=int, help="Override the vocabulary (e.g. 24000: a multi-chunk LM head).")
+    parser.add_argument("--no-emb16",  action="store_true",    help="Leave out the int16 embedding table (as a board whose windows cannot hold it).")
     args = parser.parse_args()
 
     if args.slice:
@@ -200,7 +201,8 @@ def main():
     else:
         cfg = BONSAI_TINY_HYBRID_1K if args.hybrid_1k else BONSAI_TINY_HYBRID if args.hybrid else BONSAI_TINY
         img, man, manifest = generate(args.out, args.channels, args.seed, cfg=cfg,
-                                      kseg_max=args.kseg_max, trit5=args.trit5, vocab=args.vocab)
+                                      kseg_max=args.kseg_max, trit5=args.trit5, vocab=args.vocab,
+                                      emb16=not args.no_emb16)
     print(f"image    : {img} ({os.path.getsize(img)/1e6:.2f} MB)")
     print(f"manifest : {man}")
     print(f"payload  : {manifest['payload_beats']} beats/channel "

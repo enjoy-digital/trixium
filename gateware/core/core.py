@@ -67,6 +67,8 @@ class TriXiumConfig:
     reader_n_ids: int              = 4     # ARIDs a reader rotates (HBM pipelines across IDs); 1 where the
                                            # path to the memory needs the AR order back (AXIReadMerge in front
                                            # of a controller that may reorder across IDs: the Efinix one).
+    reader_slots: bool             = False # The readers reorder in their output RAM (AXIReader slots), no
+                                           # per-ID landing FIFOs (~1k LUTs a channel).
     pipe_clk: str                  = ""    # The channel pipes' own clock domain (PipeIsland), "": the engine's.
     readers_cd: str                = ""    # The memory's clock domain the channel readers run in (ReaderIsland, on
                                            # the core's read_ports), "": the engine's. Requires pipe_clk.
@@ -273,6 +275,7 @@ class TriXiumCore(LiteXModule):
             reader_fifo_depth = config.reader_fifo_depth,
             reader_max_bursts = config.reader_max_bursts,
             reader_n_ids      = config.reader_n_ids,
+            reader_slots      = config.reader_slots,
             axpy       = config.with_axpy,
             pipe_cd    = "peng" if config.pipe_clk else None,
             readers_cd = "reng" if config.readers_cd else None,
@@ -303,7 +306,7 @@ class TriXiumCore(LiteXModule):
             self.add_constant("TRIXIUM_DNSTREAM_LANES", len(axis))
             self.add_constant("TRIXIUM_DNSTREAM_SUBLANES", self.engine.dnstream.sublanes)
             self.add_constant("TRIXIUM_DNSTREAM_ZERO") # Op 5 bias bit 0: state taken as +0.0.
-            self.add_constant("TRIXIUM_DNSTREAM_WOFF") # Op 5 writes back at wbase + dstride beats.
+            self.add_constant("TRIXIUM_DNSTREAM_WOFF", 2) # Op 5 writes back at wbase + dstride beats (2: signed over 33 bits).
         self.engine_csr = EngineCSR(self.engine, seq=seq)
 
         # Scratchpad unit dispatch: a unit's command is accepted only while it may own the port.
