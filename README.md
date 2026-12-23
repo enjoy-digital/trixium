@@ -14,12 +14,13 @@
 **[Watch the video](doc/images/trixium.mp4)** (2:11, 720p, sound on; made from code, see
 [`doc/illustration/`](doc/illustration/)).
 
-**TriXium** runs ternary LLMs on FPGA: PrismML's **Bonsai** models decoded entirely on the
-card, open source end to end with LiteX. Ternary-Bonsai 1.7B and 8B (Qwen3) and
-Ternary-Bonsai-2 27B, 4B and 2B (Qwen3.5, a hybrid of DeltaNet and attention layers) run on second-hand
-FPGA accelerator cards; the host only tokenizes. Every matrix weight is -1, 0 or +1 (plus one
-fp16 scale shared by each group of 128), so the "matrix multiply" is *add, skip or subtract*
-across 128 activations, then a single multiply by the group's scale. The hardware is built
+**TriXium** runs ternary LLMs on FPGA, decoded entirely on the card, open source end to end with
+LiteX. It started with PrismML's **Bonsai** models and now also runs LoyalAI's **Loyal**: from
+1.7B to 27B parameters, on the Qwen3 architecture and on the Qwen3.5 one (a hybrid of DeltaNet
+and attention layers). They run on second-hand FPGA accelerator cards; the host only tokenizes.
+Every layer's matrix weight is -1, 0 or +1 (plus one fp16 scale shared by each group of 128), so
+the "matrix multiply" is *add, skip or subtract* across 128 activations, then a single multiply
+by the group's scale. The hardware is built
 around the one thing that really limits single-user chat: how many bytes per token the memory
 can deliver.
 
@@ -46,6 +47,7 @@ With a card and its host in `~/.config/trixium/boards.ini`
 ```sh
 trixium deploy --board ypcb --model 1p7b     # bitstream, firmware, weights, tokens, bench
 trixium deploy --board ypcb --model 2b       # the hybrid build: Ternary-Bonsai-2 2B (4b: the 4B)
+trixium deploy fk33_hybrid_dn2nvrs4h --board fk33 --model loyal   # the FK33's 27B build (doc/boards.md): Loyal 6GB (27b2p5: Bonsai 2.5)
 trixium chat                                 # on the card's host: talk to it
 trixium smi -l 1                             # and watch it work
 ```
@@ -69,13 +71,15 @@ Batch-1 decode on the card, first tokens checked against the reference:
 | | | Ternary-Bonsai 1.7B | 53.8 |
 | SQRL **FK33** (XCVU33P) | 8 GB HBM2, 16 channels | Ternary-Bonsai 8B | 30.3 |
 | | | Ternary-Bonsai 1.7B | **106.3** |
+| | 8 GB HBM2 (hybrid build) | Ternary-Bonsai-2.5 **27B** | **8.51** |
+| | | Loyal 6GB (**27B**) | 7.84 |
 | Inspur **YPCB-00338** (XC7K480T) | 2x DDR3-1066 x64 | Ternary-Bonsai 8B | 8.11 |
 | | | Ternary-Bonsai 1.7B | **35.2** |
 | | 2x DDR3-1066 x64 (hybrid build) | Ternary-Bonsai-2 4B | 9.23 |
 | | | Ternary-Bonsai-2 2B | 20.33 |
 
-The models, all PrismML's, straight from their GGUF files (the converter copies the ternary codes
-and scales bit for bit):
+The models, straight from their GGUF files (the converter copies the ternary codes and scales bit
+for bit; Loyal's 2-3 bit embedding and LM head are covered in [`doc/boards.md`](doc/boards.md#hybrid-build-the-27b)):
 
 | model | architecture | weights streamed per token | runs on |
 | --- | --- | ---: | --- |
@@ -84,6 +88,13 @@ and scales bit for bit):
 | Ternary-Bonsai-2 2B | Qwen3.5: DeltaNet + attention layers | 0.41 GB | YPCB-00338 (hybrid build) |
 | Ternary-Bonsai-2 4B | Qwen3.5 | 0.94 GB | YPCB-00338 (hybrid build) |
 | Ternary-Bonsai-2 27B | Qwen3.5 | ~5.4 GB | XCU1525 |
+| Ternary-Bonsai-2.5 27B | Qwen3.5 | ~5.4 GB | FK33 (hybrid build) |
+| Loyal 6GB (LoyalAI, a ternary Qwen3.8 27B) | Qwen3.5 | ~6.4 GB (8-bit LM head) | FK33 (hybrid build) |
+
+The Bonsai models are PrismML's. The core is not tied to them: Loyal needed its GGUF weight formats
+in the converter ([`model/qformats.py`](model/qformats.py)), some firmware and reference tokens,
+but no gateware change. Another ternary model of these two architectures should take the same
+route, if it fits the board's memory.
 
 Bytes with 5-trit codes (1.6 bits per weight plus the fp16 group scales); the 2-bit images the
 FK33 and XCU1525 use read about 25% more.
@@ -151,7 +162,7 @@ vector unit and fixed-function units added only where profiling showed they pay.
 | compute | 2D grid of multipliers (int8 / 4-bit / bf16) | ✅ **adder trees, sign-select instead of multiply** |
 | bytes per weight | 4-16 bits (4-bit, int8, bf16) | ✅ **1.7-2.1 bits** |
 | multipliers (DSP blocks) | one per MAC: the array *is* multipliers | ✅ **one per 128 weights** |
-| models | ✅ **any, quantized; one bitstream, a compiler** | natively ternary models (PrismML Bonsai) |
+| models | ✅ **any, quantized; one bitstream, a compiler** | natively ternary models (PrismML's Bonsai, LoyalAI's Loyal) |
 | new layer types | ✅ **software** | firmware, sometimes gateware, then a build |
 
 ✅ the better side of each row (the first row is two different jobs, not a contest).
@@ -269,8 +280,8 @@ TriXium stands on [LiteX](https://github.com/enjoy-digital/litex),
 [LiteX-Boards](https://github.com/litex-hub/litex-boards) (the YPCB-00338 platform after
 TiferKing's documentation), [Migen](https://github.com/m-labs/migen),
 [VexiiRiscv](https://github.com/SpinalHDL/VexiiRiscv) (SpinalHDL), Verilator, OpenOCD and
-openFPGALoader. It runs [PrismML](https://prismml.com/news/ternary-bonsai)'s Bonsai models
-(trained on Qwen's Qwen3 / Qwen3.5 architectures) from GGUF files
+openFPGALoader. It runs [PrismML](https://prismml.com/news/ternary-bonsai)'s Bonsai models and
+[LoyalAI](https://huggingface.co/LoyalAI/loyal-6gb)'s Loyal 6GB (on Qwen's architectures) from GGUF files
 ([llama.cpp](https://github.com/ggml-org/llama.cpp) / ggml), with PrismML's llama.cpp fork as the
 reference, and owes the idea of ternary LLMs to [BitNet](https://github.com/microsoft/BitNet)
 and its DDR3 bring-up technique to [openTPU](https://github.com/FeSens/openTPU). Bitstreams are

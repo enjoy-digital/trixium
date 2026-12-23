@@ -67,6 +67,9 @@ trixium convert models/8b/Ternary-Bonsai-8B-PQ2_0.gguf        # -> models/bons/b
 trixium convert --board ypcb models/1.7b/Ternary-Bonsai-1.7B-PQ2_0.gguf  # -> ...-n8-ypcb.img (5-trit codes)
 trixium convert --board ypcb --channels 4 models/2b/Ternary-Bonsai-2-2B-PTQ1_0.gguf  # -> bonsai2-2b-n4-ypcb.img (./trixium_ypcb.py --hybrid)
 trixium convert --board ypcb --channels 4 models/4b/Ternary-Bonsai-2-4B-PTQ1_0.gguf  # -> bonsai2-4b-n4-ypcb.img (same build; trixium deploy --board ypcb --model 2b|4b)
+trixium models 27b-2.5 loyal-6gb                      # the FK33's 27Bs: Ternary-Bonsai-2.5, LoyalAI's Loyal 6GB
+trixium convert --board fk33-hybrid models/27b-2.5/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf  # -> bonsai2p5-27b-n16-fk33.img (trixium deploy --board fk33 --model 27b2p5)
+trixium convert --board fk33-hybrid models/loyal-6gb/loyal-6gb.gguf  # -> loyal-27b-n16-fk33.img (trixium_fk33.py --hybrid; trixium deploy --board fk33 --model loyal)
 trixium tokenizer models/1.7b/tokenizer.json                  # -> models/1.7b/tokenizer.bin
 trixium verify models/bons/bonsai-1p7b-n16.img
 ```
@@ -74,7 +77,8 @@ trixium verify models/bons/bonsai-1p7b-n16.img
 The converter does not requantize: the GGUF's ternary codes (PrismML `PQ2_0` / `PTQ1_0`) and
 fp16 group scales are copied bit for bit, repacked into 32-byte beats and sharded across the
 memory channels, with a few precomputed tables (RoPE, int16 norm weights, a pre-decoded
-embedding). Format: [`model/layout.py`](../model/layout.py). The XCU1525's 8B and 27B images use
+embedding). One exception: 8-bit rows wider than 4,096 columns are partly rounded again
+([`boards.md`](boards.md#hybrid-build-the-27b)). Format: [`model/layout.py`](../model/layout.py). The XCU1525's 8B and 27B images use
 its own channel windows ([`boards.md`](boards.md#memory-layout)).
 
 ## Run on the card

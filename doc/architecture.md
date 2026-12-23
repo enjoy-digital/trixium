@@ -1,8 +1,9 @@
 # TriXium architecture
 
-TriXium runs PrismML's Bonsai ternary language models (Ternary-Bonsai 1.7B / 8B, Qwen3
-topology; Ternary-Bonsai-2 27B, Qwen3.5 hybrid with Gated DeltaNet layers) entirely on an FPGA
-card, designed bit-exact against a Python reference (exact in simulation; for the open
+TriXium runs ternary language models of two architectures, Qwen3 (PrismML's Ternary-Bonsai 1.7B /
+8B) and the Qwen3.5 hybrid with Gated DeltaNet layers (Ternary-Bonsai-2 2B / 4B / 27B,
+Ternary-Bonsai-2.5 27B, LoyalAI's Loyal 6GB), entirely on an FPGA card,
+designed bit-exact against a Python reference (exact in simulation; for the open
 card-level issues see [boards: known issues](boards.md#known-issues)). This document explains
 how a token is computed, what each block does, and why the design is a small RISC-V CPU with
 a microcoded vector unit and streaming fixed-function units rather than a TPU-style systolic
@@ -23,7 +24,7 @@ Ternary weights change the arithmetic as well as the bandwidth:
 
 ![A ternary dot product: select +x, skip, or -x, then add](images/video-ternary.jpg)
 
-- **Bytes.** A Bonsai matrix weight is a trit {-1, 0, +1}, stored as 2 bits plus one fp16
+- **Bytes.** A matrix weight is a trit {-1, 0, +1}, stored as 2 bits plus one fp16
   scale per 128 weights: 2.125 bits per weight (1.73 with the YPCB's 5-trits-per-byte codes),
   ~4x fewer bytes than int8 and ~2x fewer than 4-bit formats. At equal bandwidth that is the
   throughput ratio.
@@ -172,7 +173,7 @@ cooler FPGAs than a generic design would need.
 - **Batch-1 only.** Prefill and batched decode do not reuse weights in this design: prompts
   are processed token by token.
 - **Natively ternary models only.** The density advantage requires models trained ternary
-  (PrismML's Bonsai family); arbitrary off-the-shelf models would need a different engine.
+  (PrismML's Bonsai, LoyalAI's Loyal); arbitrary off-the-shelf models would need a different engine.
 - **Area per unit.** Each fixed-function unit costs LUTs and timing closure work on a
   near-full die; the 27B configuration fills the XCU1525's VU9P to its routing limit.
 

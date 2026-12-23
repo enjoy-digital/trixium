@@ -11,6 +11,8 @@ the [known issues](boards.md#known-issues)). How the numbers evolved: [`timeline
 | XCU1525 (4x DDR4-1500) | Ternary-Bonsai-2 27B | 4.03 | 34.2 M | sys 137.5 MHz (v31b) |
 | XCU1525 | Ternary-Bonsai 8B | 14.9 | 8.37 M | sys 125 MHz |
 | XCU1525 | Ternary-Bonsai 1.7B | 53.8 | 2.32 M | sys 125 MHz |
+| FK33 `--hybrid` (HBM2, 16 channels) | Ternary-Bonsai-2.5 27B | 8.51 | 18.79 M | sys 160 MHz (8-token bench) |
+| FK33 `--hybrid` | Loyal 6GB (27B) | 7.84 | 20.40 M | sys 160 MHz (8-token bench) |
 | FK33 (HBM2, 16 channels) | Ternary-Bonsai 8B | 30.3 | 7.02 M | sys 212.5 MHz |
 | FK33 | Ternary-Bonsai 1.7B | 106.3 | 2.00 M | sys 212.5 MHz |
 | YPCB-00338 (2x DDR3-1066) | Ternary-Bonsai 8B | 8.11 | 15.41 M | sys 125 MHz |

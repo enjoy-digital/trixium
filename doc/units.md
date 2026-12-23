@@ -256,7 +256,10 @@ order, no normalization, no rounding) and writes one uint32 raw absmax per block
 
 Rate (32 lanes, 1,024-element blocks): the block's four sign beats, then one data read per
 clock into the kernel (32), ten butterfly stages of 16 clocks + 1 drain, 128 int32 output
-beats: ~347 clocks per block, of which the output is write-port bound.
+beats: ~347 clocks per block, of which the output is write-port bound. With two kernels
+(`kernels=2`, `--hadamard-kernels 2`) blocks alternate between them and a block's output is
+written under the next one's load and stages: 231 clocks per block over three blocks (unit
+test), ~210 in a long command. At 16 lanes (word-by-word input) a block takes ~603 clocks.
 
 The output and stats spans must not overlap each other or the inputs. Error byte: bit0
 config, bit1 bounds, bit2 overlap, bit3 core. The image's dense rotations are

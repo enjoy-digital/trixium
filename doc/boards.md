@@ -13,11 +13,11 @@ Builds need Vivado **2024.1** (the 2025.2 install lacks the VU33P).
 | clocks | sys 125 MHz, DDR4 controllers 187.5 MHz (DDR4-1500) | sys = HBM AXI 212.5 MHz, HBM 800 MHz | sys 125 MHz, DDR3 controllers 133.33 MHz (DDR3-1066); `--hybrid` build: sys 100 MHz, channel pipes 133.33 MHz, DDR3 controllers and channel readers 116.67 MHz (DDR3-933) |
 | PCIe | Gen3 x4 (LitePCIe) | Gen3 x4 (LitePCIe) | Gen2 x8 (LitePCIe) |
 | units | every scratchpad unit, DeltaNet + attention streams | engine, sequencer, vector unit (no scratchpad units) | as the FK33; `--hybrid`: the hybrid models' units sized for the part (4 channels; the attention stream at 8 lanes / 2 groups, one pass for the 2B's heads and two for the 4B's; the DeltaNet stream at two sub-lanes per channel, a 128x128 head in 2,048 clocks; Hadamard 16 lanes), the norm unit's RoPE stage on, DFI command statistics (`ddrstat`) and no vector unit (the hybrid path never runs it; this bitstream runs the hybrid models only): `ypcb_hyb9_d100`, 253k LUTs (85%) |
-| models | Ternary-Bonsai-2 27B, Ternary-Bonsai 8B / 1.7B | Ternary-Bonsai 8B / 1.7B | Ternary-Bonsai 8B / 1.7B; `--hybrid`: Ternary-Bonsai-2 2B / 4B |
+| models | Ternary-Bonsai-2 27B, Ternary-Bonsai 8B / 1.7B | Ternary-Bonsai 8B / 1.7B; `--hybrid`: Ternary-Bonsai-2.5 27B, Loyal 6GB (27B) | Ternary-Bonsai 8B / 1.7B; `--hybrid`: Ternary-Bonsai-2 2B / 4B |
 | target | [`trixium_xcu1525.py`](../trixium_xcu1525.py) | [`trixium_fk33.py`](../trixium_fk33.py) | [`trixium_ypcb.py`](../trixium_ypcb.py) |
 | build | `./trixium_xcu1525.py --build` | `./trixium_fk33.py --build` | `./trixium_ypcb.py --build` |
 | load | `./trixium_xcu1525.py --load` (openFPGALoader) | `./trixium_fk33.py --load` (OpenOCD) | `./trixium_ypcb.py --load` (openFPGALoader, HS2 cable) |
-| deploy | `trixium deploy --board xcu1525 --model 27b` | `trixium deploy --board fk33 --model 1p7b` | `trixium deploy --board ypcb --model 1p7b` (hybrid build: `--model 2b`) |
+| deploy | `trixium deploy --board xcu1525 --model 27b` | `trixium deploy --board fk33 --model 1p7b` (hybrid build: `--model 27b2p5`, `loyal`) | `trixium deploy --board ypcb --model 1p7b` (hybrid build: `--model 2b`) |
 
 ## Known issues
 
@@ -137,6 +137,7 @@ Target knobs (`./trixium_xcu1525.py --help`, `./trixium_fk33.py --help`):
 | xcu1525 | `--cpu-slr` (SLR of the CPU pblock) | 1 |
 | fk33 | `--sys-clk-freq` (= HBM AXI clock) | 212.5e6 |
 | fk33 | `--engine-channels` (pseudo-channels 1..N, max 31) | 16 |
+| fk33 | `--hybrid` (the 27B's build: units, 5-trit codes, HBM at 400 MHz, sys 125e6) | off |
 | ypcb | `--sys-clk-freq` | 125e6 |
 | ypcb | `--ddr-clk-freq` (1:4, data rate 8x) | 133.33e6 (DDR3-1066) |
 | ypcb | `--engine-channels` (multiple of 2; the bank skew follows) | 8 |
@@ -195,9 +196,8 @@ trixium convert --board xcu1525 models/27b/Ternary-Bonsai-2-27B-PTQ1_0.gguf   # 
 ```
 
 The 1.7B image is the FK33's (`trixium convert`), byte-identical. The 27B GGUF
-(`Ternary-Bonsai-2-27B-PTQ1_0.gguf`, PrismML) goes in `models/27b/` with its
-`tokenizer.json` (`trixium tokenizer models/27b/tokenizer.json`); `trixium models` fetches
-the 1.7B and 8B only.
+(`Ternary-Bonsai-2-27B-PTQ1_0.gguf`, PrismML) and its `tokenizer.json` come with
+`trixium models 27b` (then `trixium tokenizer models/27b/tokenizer.json`).
 
 ### DDR4 calibration
 
@@ -452,6 +452,165 @@ flavours, driver built on the host, detach + `openocd pld load` + warm reboot, `
 `trixium_chat -k` (CPU reset, firmware through the loader, `TRIXIUM-READY`), tokens, then
 `bench 64` + `stats`. Same reference tokens as the XCU1525 table. Reference: 1,998k
 cycles/token, 106.3 tok/s on the 1.7B at 212.5 MHz.
+
+### Hybrid build: the 27B
+
+```sh
+trixium models 27b-2.5 loyal-6gb                          # the GGUFs + tokenizers
+trixium tokenizer models/loyal-6gb/tokenizer.json         # (and models/27b-2.5/tokenizer.json)
+trixium convert --board fk33-hybrid models/27b-2.5/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf  # -> bonsai2p5-27b-n16-fk33.img
+trixium convert --board fk33-hybrid models/loyal-6gb/loyal-6gb.gguf                    # -> loyal-27b-n16-fk33.img
+trixium deploy fk33_hybrid_dn2nvrs4h --board fk33 --model loyal    # or 27b2p5
+```
+
+The build they are measured on (160 MHz sys, 200 MHz pipes):
+
+```sh
+./trixium_fk33.py --hybrid --sys-clk-freq 160e6 --pipe-clk-freq 200e6 --with-softmax --dn-sublanes 2 \
+    --silu-ways 4 --hadamard-lanes 32 --reader-slots --no-vecunit \
+    --driver --build --output-dir build/fk33_hybrid_dn2nvrs4h
+```
+
+`./trixium_fk33.py --hybrid` is the FK33's build for the 27Bs (Ternary-Bonsai-2.5, Loyal 6GB; 2026-11-26:
+the simulation gate passes, the bitstream is built with timing met and the card runs it):
+
+- **Card** (2026-11-26, `trixium deploy fk33_hybrid5 --board fk33 --model 27b2p5`, Ternary-Bonsai-2.5
+  27B): tokens `11 303 264 2526 6092 85624 1881 19484 33002 321 264` for "Once upon a time"
+  (`12162 5028 264 854`), the first 11 of PrismML's llama.cpp (greedy; the 12th differs, 51924
+  against 21030). `bench 8`: 29.5 M cycles per decoded token, **4.24 tok/s** at 125 MHz
+  (3.41 tok/s with the 3-token prefill). The HBM stack runs at 400 MHz; the upload takes 71 s.
+  The first bitstream ran with one DeltaNet state set only: the stream's negative write offset
+  was signed over 32 bits, 4 GB away on the 33-bit HBM address space (fixed in
+  `gateware/core/engine.py`, `TRIXIUM_DNSTREAM_WOFF` 2); this build has both sets, same tokens
+  and same speed.
+
+- **CPU memory bus and clock** (2026-11-27, same command, `bench 8`, tokens identical on each):
+  the CPU's memory bus on an HBM port of its own (a cache line as one burst of two 256-bit
+  beats; through the SoC bus it was 16 single reads) takes the forward from 29.3 M to 24.1 M
+  cycles, **5.14 tok/s** at 125 MHz (`fk33_hybrid_mbus`, WNS +0.086 ns; CPU share of the
+  forward 25 % -> 9 %). The build without it at 150 MHz (`fk33_hybrid_150`, WNS +0.051 ns):
+  4.99 tok/s, 29.9 M cycles per forward (the cycle count holds with the clock). Both together
+  at 162.5 MHz (`fk33_hybrid_mbus162`, WNS +0.021 ns): 24.4 M cycles per decoded token,
+  **6.66 tok/s** (5.37 with the prefill).
+  `--hbm-axi-clk-freq` puts the HBM ports, the channel readers and the pipes on a faster clock
+  than sys (the reader/pipe islands; simulation gate passed, `trixium_sim.py --board fk33
+  --hybrid --ddr-readers --port-clk-ratio 1.6 --pipe-clk-freq 200e6`), but with sys at 150 MHz
+  and the islands at 200 MHz the build (351k LUTs) did not finish routing (congestion level 5).
+  `--with-softmax` adds the attention softmax unit (unit 14): with the CPU memory bus at
+  162.5 MHz (`fk33_hybrid_sm162`, WNS +0.060 ns, SPTEST OK) 24.17 M cycles per decoded token,
+  **6.72 tok/s** (the CPU softmax, 0.40 M cycles per forward at this 10-token context, is gone;
+  the gain grows with the context). `dnzbeside on` (the z matvec beside the conv's SiLU) on
+  that boot: 24.48 M vs 23.81 M cycles per forward, slower (the conv list grows by the z stream:
+  the unit and the engine share the scratchpad and do not overlap); it stays off.
+  `--pipe-clk-freq 200e6` with sys at 160 MHz (the pipes on their own clock, past the trit5
+  datapath's 0.81 beats per clock; `fk33_hybrid_pipe`, softmax and CPU memory bus, 356,773
+  LUTs, WNS +0.034 ns, SPTEST OK): 22.21 M cycles per decoded token, **7.20 tok/s**. An FFN
+  gate matvec takes 39.3 k cycles (46.9 k on sm162), 88 % of the HBM ports at one beat per sys
+  clock: the weight streams are memory-bound. The token trace (`tprof`, 22.37 M cycles) leaves
+  the engine idle 33.7 % of the token: units alone 5.27 M, neither busy 2.51 M (CPU).
+  The DeltaNet conv list cached (keyed by layer and window phase) and started as soon as the
+  projections end, the per-head scalars finishing under it (`dnmask`, default on): same boot,
+  `abtoggle dnmask -n 6 --rounds 2`, tokens identical, 22.16 M -> 21.92 M cycles per forward
+  (-1.1 %), 22.03 M per decoded token, **7.26 tok/s**. The embedding restore (`embres`, per
+  row): fetch + split 138 k, unit 3 transform 23 k, CPU recombine 200 k, round + store 205 k
+  cycles (the CPU passes miss the data cache on the 61 KB of int32 chunk results).
+  The CPU data cache with 4 refill + 4 writeback slots and the RPT hardware prefetcher
+  (`--lsu-l1-refill-count=4 --lsu-l1-writeback-count=4 --lsu-hardware-prefetch=rpt`, WNS
+  +0.026 ns): tokens OK, recombine 200 k -> 145 k, round + store 205 k -> 173 k per row (split
+  unchanged), 21.86 M per decoded token (7 tokens; 21.82 M over 3), **7.32 tok/s** (+0.8 %,
+  separate boots). The Verilator simulation shows the opposite (embed 1.98 M -> 2.69 M): its
+  memory latency is too short for extra refill slots to pay.
+  Firmware on that build: the attention list built while the q/k/v+RoPE list runs (`atpost`,
+  default on; its records written after a join, over the q/k norm weights): same boot,
+  `abtoggle atpost -n 6 --rounds 2`, tokens identical, 21.82 M -> 21.49 M cycles per forward
+  (-1.5 %), 7.41 tok/s. Then the DeltaNet conv list started from the stream-records loop too (the
+  projections end there: the token trace showed ~9 k engine-idle cycles per layer at the end of
+  `dn_act`), and the attention out projection fused with the residual and the FFN norm (the
+  out+residual list was declined on the 27B: `out_resid_build` got n_embd, 5,120, for a
+  6,144-wide input; the tiny gate model has q_dim = n_embd): tokens OK, 21.31 M per decoded
+  token, **7.51 tok/s** (`trixium deploy`, 8-token bench).
+  Two DeltaNet sub-lanes on the 3-stage adder (`--dn-sublanes 2`, 512 instead of 1,024 cycles
+  per head; full-SoC simulation gate PASS) do not fit the part: +59 k LUTs (16 more lanes of 4
+  FP32 multipliers and 3 adders), 430 k after synthesis (97.9 %), and the route fails (21 k nets
+  in partial conflict). With SiLU at 4 ways too: 439 k LUTs, and the halved decay memories leave
+  URAM for block RAM (1,361 of 1,344 sites; `trixium_fk33.py` now keeps them in URAM).
+  SiLU at 4 ways alone (`--silu-ways 4`, `fk33_hybrid_s4`): 377,799 LUTs (85.9 %), timing gate
+  PASS at 160/200 MHz; tokens OK, FFN lists 7.67 M -> 7.43 M cycles per forward, 146.08 M
+  cycles over 7 decoded tokens = 20.87 M per token, **7.67 tok/s** (separate boots, 8-token
+  bench).
+  Area recovered to fit the two sub-lanes (`fk33_hybrid_dn2nvrs`: `--dn-sublanes 2
+  --no-vecunit --reader-slots`, SiLU at 2 ways; full-SoC simulation gate PASS): the restore
+  unit sums the FFN down's two K-segment partials itself (ABI 1.1), so the 27B no longer needs
+  the vector unit, and the AXI readers write R beats into per-burst slots of one RAM instead of
+  per-ID landing FIFOs. 368,766 LUTs after place (83.9 %), timing gate PASS at 160/200 MHz.
+  Tokens OK, DeltaNet heads 1.78 M cycles per forward, 138.63 M cycles over 7 decoded tokens =
+  19.80 M per token, **8.08 tok/s**; instrumented forward 1.73x the weight-stream floor (8-token
+  bench).
+  With SiLU at 4 ways too (`fk33_hybrid_dn2nvrs4`, sim gate PASS): 372,833 LUTs (84.8 %), timing
+  PASS; tokens OK, 135.59 M cycles over 7 decoded tokens = 19.37 M per token, **8.26 tok/s**;
+  two more 8-token benches in the same boot 24.058 M and 24.056 M cycles per token (prefill
+  included, spread < 0.01 %). Floor with the DeltaNet state (288 MB read and written per forward):
+  11.86 M cycles, the forward 1.61x it. Token trace: the engine idles 30 % of a token, the
+  largest share the out+residual lists' prepare (quantize, Hadamard, requantize) and tail (add,
+  norm) at ~15.8 k cycles per list (2.0 M per token); the embedding row restore 0.56 M on the
+  CPU (`embres`: split 138 k, unit transform 19 k, recombine 145 k, round 258 k), main-RAM
+  cache misses rather than arithmetic.
+  With the Hadamard at 32 lanes, streamed (`fk33_hybrid_dn2nvrs4h`, `--hadamard-lanes 32`, sim
+  gate PASS): 379,850 LUTs (86.4 %), WNS +0.037 ns; tokens OK, 131.66 M cycles over 7 decoded
+  tokens = 18.81 M per token, **8.51 tok/s**; the forward 1.56x the weights+state floor. The same
+  firmware lets the embedding restore write the FP32 row in place (538 k cycles per forward, was
+  562 k); its round branch-free and four elements at a time: 520 k (round 245 k -> 227 k: the
+  pass is bound by its main-RAM traffic, not its compares), 131.49 M over 7 tokens, 8.52 tok/s
+  (separate boots). Two Hadamard kernels alternating blocks (`--hadamard-kernels 2`, sim gate PASS) take
+  394,420 LUTs and miss timing (WNS -0.338 ns, 2,098 endpoints, spread over the DeltaNet
+  stream's FP32 adders, the scratchpad memories and the conv buffers rather than the Hadamard
+  itself: the part's congestion, not the unit's logic): not used.
+
+- **Loyal 6GB** (2026-12-22, `LoyalAI/loyal-6gb`, a ternary Qwen3.8-27B; same bitstream,
+  `trixium deploy fk33_hybrid_dn2nvrs4h --board fk33 --model loyal`): "The capital of France is"
+  gives `11751 13 198 760 6511 314 9338 369`, llama.cpp's greedy tokens. `bench 8`: 142.77 M cycles
+  over 7 decoded tokens = 20.40 M per token, **7.84 tok/s** at 160 MHz (Bonsai 2.5 with the same
+  firmware: 131.54 M, 18.79 M per token, 8.51 tok/s). The difference is the LM head, stored at 8
+  bits: 2.21 M cycles per forward against 0.54 M. What the model changes: the rotation's signs come
+  after the Hadamard (unit 3's `inverse` mode), the LM head (Q3_K in the GGUF, Q8 rows on the card)
+  and the embedding (Q2_K) are not rotated. The context is 1,024 positions: at 2,048 the
+  attention stream's K/V do not fit the 516 MB channel windows (Bonsai 2.5 runs at 1,024 too: the
+  firmware's main RAM limits both).
+- **Q8 rows wider than 4,096 columns**: the pipes keep 128 scales per row (`scale_ram`,
+  `gateware/core/pipe.py`), and a 5,120-wide Q8 row has 160: groups 128..159 overwrite 0..31. The
+  converter gives each such pair of groups one common scale (`share_wrapped_scales`), which rounds
+  their weights again (0.56 % relative error in those 64 groups of Loyal's LM head; the others are
+  exact). Images converted before 2026-12-22 have the problem in their DeltaNet alpha/beta
+  projections (the 27B's): reconvert them (Bonsai 2.5 reconverted: same reference tokens, 8.51 tok/s).
+
+- **Build** (Vivado 2024.1, 2 h): 331,657 LUTs (75.4% of the XCVU33P, 40,322 of them LUT RAM),
+  262,970 registers, 625 block RAM tiles of 672 (93.0%), 17 URAM, 912 DSPs; WNS +0.155 ns at
+  125 MHz, WHS +0.010 ns, no failing endpoint.
+- **Units**: the XCU1525's 27B set (every scratchpad unit, the DeltaNet and attention streams),
+  5-trit weight codes, no AXPY datapath in the pipes, the vector unit kept (the FFN down
+  projection's two K-segments are summed by a vector program), the CPU with its FPU. Sized for
+  the part: the attention stream at 12 lanes / 2 groups (the 27B's 4 KV heads in two passes),
+  the Hadamard at 16 lanes, two SiLU ways. Block RAM is the scarce resource (the XCU1525 sizes
+  take 699 tiles): the streams' small wide output and accumulator memories (`dns_ob*`,
+  `attn_acc*`) are constrained to LUT RAM. A global `-max_bram` is not the tool for it: it
+  moves the large buffers to LUT RAM instead (109% LUTs).
+- **Clocks**: one domain at 125 MHz. The units close at 125-150 MHz, and an HBM AXI port must
+  run between a quarter and a half of the stack clock, so the stack runs at 400 MHz
+  (`gateware/memory/hbm_400.xci`: the IP's low-frequency mode, the 800 MHz file's
+  memory-controller settings otherwise). A pseudo-channel still delivers 6.4 GB/s, above the
+  4 GB/s a 256-bit port takes at 125 MHz. This stack clock has not run on the card.
+- **Memory**: the 8 GB as one memory. The CPU's main_ram is the first 256 MB (port 0); engine
+  channel c's window starts at 320 MB + c x 492 MB, on the AXI port of the pseudo-channel under
+  the middle of its weights (ports 1, 3, ... 25, 26, 28, 30). The windows are not
+  pseudo-channel aligned, so part of each stream crosses the AXI switch to a neighbouring
+  pseudo-channel (the forward runs at 2.55x its one-beat-per-clock floor, `bench 8`).
+- **Image**: `trixium convert --board fk33-hybrid <27B GGUF>`: 5-trit codes and no int16
+  embedding table (each row is restored from the ternary table), 6.38 GB, 398.5 MB per channel
+  of a 492 MB window; the KV reservation, both DeltaNet state sets and the attention stream's
+  rows take ~55 MB more. With 2-bit codes (7.5 GB) or the int16 table (+2.5 GB) it does not fit.
+- **Simulation**: `./trixium_sim.py --board fk33 --hybrid --build --gate` (the same map on the
+  single-memory model, a tiny 27B-shaped image with K-segments, 5-trit codes and no int16
+  table): 87 of 87 checksums identical to the mirror, the resident path on.
 
 ## YPCB-00338-1P1
 
