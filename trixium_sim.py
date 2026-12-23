@@ -1090,6 +1090,12 @@ def build_sim(args, board, out_dir):
     if args.silu_ways and "unit_options" in soc_kwargs:
         soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
                                            if k != "silu_ways") + (("silu_ways", args.silu_ways),)
+    if args.hadamard_lanes and "unit_options" in soc_kwargs:
+        soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
+                                           if k != "hadamard_lanes") + (("hadamard_lanes", args.hadamard_lanes),)
+    if args.hadamard_kernels and "unit_options" in soc_kwargs:
+        soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
+                                           if k != "hadamard_kernels") + (("hadamard_kernels", args.hadamard_kernels),)
     if args.reader_slots and "unit_options" in soc_kwargs:
         soc_kwargs["unit_options"] = tuple((k, v) for k, v in soc_kwargs["unit_options"]
                                            if k != "reader_slots") + (("reader_slots", True),)
@@ -1175,6 +1181,8 @@ def main():
     parser.add_argument("--ddr-readers",    action="store_true",                                   help="--board ypcb: the channel readers in the controllers' ddr domain (reader islands), with --pipe-clk-freq.")
     parser.add_argument("--pipe-clk-freq",  default=0, type=float,                                 help="--board ypcb: the channel pipes' own clock (PipeIsland), 0: the sys clock.")
     parser.add_argument("--silu-ways",      default=0, type=int,                                   help="--hybrid: unit 11's kernels in lockstep (0: the board's default).")
+    parser.add_argument("--hadamard-lanes", default=0, type=int,                                   help="--hybrid: unit 3's butterflies per clock (0: the board's default).")
+    parser.add_argument("--hadamard-kernels", default=0, type=int,                                 help="--hybrid: unit 3's kernels (0: the board's default; 2 needs 32 lanes).")
     parser.add_argument("--dn-sublanes",    default=0, type=int,                                   help="--hybrid: DeltaNet stream sub-lanes per channel (0: the board's default).")
     parser.add_argument("--reader-slots",   action="store_true",                                   help="--hybrid: the HBM readers reorder in their output RAM (AXIReader slots).")
     parser.add_argument("--no-vecunit",     action="store_true",                                   help="--hybrid: no vector unit (the restore sums the K-segments).")

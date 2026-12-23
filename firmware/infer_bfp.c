@@ -660,6 +660,8 @@ static uint32_t *er_out;   // The int16 row, cached, then one engine fetch into 
 int embed_restore_unit = 1;
 static uint64_t er_cyc[4]; // Console `embres`: fetch + split, transform, recombine, round.
 static uint32_t er_calls;
+static float   *er_fdst;   // infer_embed_f's FP32 row: the restore writes it directly
+static int      er_fdone;  // (er_fdone), skipping the int16 row's trip through the scratchpad.
 
 void embed_restore_print(void)
 {
@@ -787,6 +789,10 @@ static int embed_row_restore(const struct bons_entry *e, int row, uint32_t sp_ds
             er_cyc[0] += t1 - t0;
             er_cyc[1] += t2 - t1;
             if (narrow) {
+                // Recombined into the caller's FP32 row itself (er_fdst), converted in place
+                // below: one main-RAM array instead of three (the passes are miss-bound).
+                if (er_fdst && er_out && n % 16 == 0)
+                    v32 = (int32_t *)er_fdst;
                 uint32_t am = 0;
                 for (int j = 0; j < n; j++) {
                     int32_t y = er_rot[(nck - 1)*n + j];
@@ -869,6 +875,26 @@ quantize:;
     uint32_t *ow = (er_out && n == er_width && n % 16 == 0) ? er_out : NULL;
     if (is32 && ow) {                    // The usual row: all in 32 bits (|y| < 2^31, r <= 16).
         uint32_t rmask = r > 0 ? (1u << r) - 1 : 0, half = r > 0 ? 1u << (r - 1) : 0;
+        float *fd = er_fdst;
+        float  fs = fd ? ldexpf(1.0f, e16min + er_fexp + r) : 0.0f;
+        if (fd && r > 0) {
+            // The usual case, branch-free and four elements at a time (the round's compares
+            // and the convert/multiply latency were ~40 cycles per element): with
+            // mag = a*2^r + rem, (mag + half - 1 + (a & 1)) >> r is a rounded half to even.
+            uint32_t hm1 = half - 1;
+            for (int j = 0; j < n; j += 4) {
+                int32_t y[4], q[4];
+                for (int k = 0; k < 4; k++) y[k] = v32[j + k];
+                for (int k = 0; k < 4; k++) {
+                    uint32_t s   = (uint32_t)(y[k] >> 31);
+                    uint32_t mag = ((uint32_t)y[k] ^ s) - s;
+                    uint32_t a   = (mag + hm1 + ((mag >> r) & 1u)) >> r;
+                    a = a > 32767u ? 32767u : a;
+                    q[k] = (int32_t)((a ^ s) - s);
+                }
+                for (int k = 0; k < 4; k++) fd[j + k] = (float)q[k]*fs;
+            }
+        } else
         for (int j = 0; j < n; j += 2) {
             uint32_t w = 0;
             for (int k = 0; k < 2; k++) {
@@ -882,9 +908,17 @@ quantize:;
                     mag <<= -r;
                 }
                 if (mag > 32767) mag = 32767;
-                w |= (uint32_t)(uint16_t)(y < 0 ? -(int32_t)mag : (int32_t)mag) << (16*k);
+                int32_t q = y < 0 ? -(int32_t)mag : (int32_t)mag;
+                if (fd) fd[j + k] = (float)q*fs;  // infer_embed_f's (float)row[i]*s (in place)
+                w |= (uint32_t)(uint16_t)q << (16*k);
             }
-            ow[j/2] = w;
+            if (!fd) ow[j/2] = w;
+        }
+        if (fd) {                        // The FP32 row is the caller's: no int16 round trip.
+            er_fdone = 1;
+            er_cyc[3] += perf_now64() - t3;
+            er_calls++;
+            return e16min + er_fexp + r;
         }
     } else
     for (int j = 0; j < n; j += 2) {
@@ -929,7 +963,11 @@ int infer_embed_f(int token, float *dst)
 {
     const struct bons_entry *emb = model_entry(ROLE_TOK_EMB, 0);
     if (!emb) return -1;
+    er_fdst = dst; er_fdone = 0;
     int e = embed_row_fetch(emb, token, SP_XR);
+    er_fdst = NULL;
+    if (er_fdone)
+        return 0;
     float s = ldexpf(1.0f, e);
     // The row to main RAM by one engine STORE (~1.5k cycles with the dispatch) and converted
     // from cached memory: read from the scratchpad it was 1,024 uncached bus reads of two

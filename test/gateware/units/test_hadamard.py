@@ -280,9 +280,9 @@ def test_compiled_integer_hadamard():
 # HadamardScratchpad -------------------------------------------------------------------------------
 
 class RotationSP(LiteXModule):
-    def __init__(self, size=8192, block_size=256, lanes=32):
+    def __init__(self, size=8192, block_size=256, lanes=32, kernels=1):
         self.sp = Scratchpad(size=size)
-        self.unit = HadamardScratchpad(size, block_size, lanes)
+        self.unit = HadamardScratchpad(size, block_size, lanes, kernels=kernels)
         self.grant = Signal(reset=1)
         self.comb += [self.sp.fill.adr.eq(self.unit.sp_rd_adr), self.unit.sp_rd_dat.eq(self.sp.fill.dat_r),
                      self.unit.sp_wr_gnt.eq(self.grant & self.unit.sp_wr_req),
@@ -347,12 +347,12 @@ def run_command(dut, blocks=3, inverse=False, size=256, seed=3, half=False,
     assert (yield dut.sp.mem[(dst + blocks*size*4)//32]) == sentinel
 
 
-@pytest.mark.parametrize("lanes", [8, 32])
+@pytest.mark.parametrize("lanes,kernels", [(8, 1), (32, 1), (32, 2)])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_hadamard_half_blocks_on_the_1024_unit(lanes, inverse):
+def test_hadamard_half_blocks_on_the_1024_unit(lanes, kernels, inverse):
     """ABI 1.1 half=1: 512-element blocks (the Bonsai 2 2B/4B) on the 1,024 unit, packed back to
     back (src, signs, dst), streamed (32 lanes) and word by word (8); then a full block."""
-    dut = RotationSP(size=32768, block_size=1024, lanes=lanes)
+    dut = RotationSP(size=32768, block_size=1024, lanes=lanes, kernels=kernels)
     bases = (0x100, 0x1000, 0x2000, 0x7000)
     def bench():
         yield from run_command(dut, blocks=3, inverse=inverse, size=512, half=True, bases=bases)
@@ -360,13 +360,18 @@ def test_hadamard_half_blocks_on_the_1024_unit(lanes, inverse):
     run_simulation(dut, bench())
 
 
+@pytest.mark.parametrize('kernels', [1, 2])
 @pytest.mark.parametrize('inverse', [False, True])
-def test_hadamard_shared_scratchpad_words_signs_bounds_and_reuse(inverse):
-    dut = RotationSP()
+def test_hadamard_shared_scratchpad_words_signs_bounds_and_reuse(inverse, kernels):
+    dut = RotationSP(size=16384, kernels=kernels)
     def run():
         yield from run_command(dut, inverse=inverse)
         yield
         yield from run_command(dut, inverse=not inverse, seed=11)
+        yield
+        yield from run_command(dut, blocks=8, inverse=inverse, seed=12,   # every stats lane
+                               bases=(0x100, 0xA00, 0xC00, 0x2C20))
+        yield from run_command(dut, blocks=1, inverse=not inverse, seed=13)
     run_tb(dut, run())
 
 
@@ -377,8 +382,9 @@ def test_hadamard_shared_scratchpad_words_signs_bounds_and_reuse(inverse):
     ({'stats': 0xffffe0}, 2), ({'dst': 0x100}, 4), ({'dst': 0x500}, 4),
     ({'stats': 0x100}, 4), ({'stats': 0x500}, 4), ({'stats': 0x800}, 4),
 ])
-def test_hadamard_rejects_full_span_before_any_scratchpad_access(changed, mask):
-    dut = RotationSP()
+@pytest.mark.parametrize('kernels', [1, 2])
+def test_hadamard_rejects_full_span_before_any_scratchpad_access(changed, mask, kernels):
+    dut = RotationSP(kernels=kernels)
     def run():
         fields = dict(src=0x100, signs=0x500, dst=0x800, stats=0x1800, blocks=3, inverse=0)
         fields.update(changed)
@@ -580,13 +586,14 @@ def test_without_overlap_the_rotation_waits_for_the_nowait_fetch():
     run_cluster(dut, run())
 
 
-def test_hadamard_streamed_input_rate():
+@pytest.mark.parametrize('kernels', [1, 2])
+def test_hadamard_streamed_input_rate(kernels):
     # 32 lanes, 1,024-element blocks (the targets' configuration): the input streams one core
     # word per clock after the block's sign beats, so a block costs its sign beats, 32 input
     # words, 10 stages of 16 issue clocks + 1 drain, and 128 int32 output beats, plus a few
     # control clocks - not three clocks per input word (request, capture, send).
     size, blocks = 1024, 3
-    dut = RotationSP(size=64*1024, block_size=size)
+    dut = RotationSP(size=64*1024, block_size=size, kernels=kernels)
     cycles = []
     def run():
         rng = random.Random(5)
@@ -611,5 +618,9 @@ def test_hadamard_streamed_input_rate():
             assert actual == expected
     run_tb(dut, run())
     per_block = cycles[0]/blocks
-    print(f"\nhadamard: {per_block:.0f} clocks per 1,024-element block")
-    assert per_block <= size//256 + size//32 + 10*(size//64 + 1) + size//8 + 16, per_block
+    print(f"\nhadamard: {per_block:.0f} clocks per 1,024-element block ({kernels} kernels)")
+    serial = size//256 + size//32 + 10*(size//64 + 1) + size//8 + 16
+    if kernels == 1:
+        assert per_block <= serial, per_block
+    else:   # the output of a block under the next one's load and stages: ~1.4x at 3 blocks
+        assert per_block <= serial - (blocks - 1)*(size//8)/blocks + 8, per_block

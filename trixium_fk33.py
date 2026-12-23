@@ -142,7 +142,7 @@ class _CRG(LiteXModule):
 
 class TriXiumFK33SoC(SoCCore):
     def __init__(self, sys_clk_freq=212.5e6, engine_channels=16, hbm_xci=HBM_XCI, hybrid=False,
-        attn_geometry = HYBRID_ATTN, hbm_axi_clk_freq=0, with_softmax=False, pipe_clk_freq=0, dn_sublanes=1, silu_ways=2, with_vecunit=True, reader_slots=False,
+        attn_geometry = HYBRID_ATTN, hbm_axi_clk_freq=0, with_softmax=False, pipe_clk_freq=0, dn_sublanes=1, silu_ways=2, hadamard_lanes=16, hadamard_kernels=1, with_vecunit=True, reader_slots=False,
         **kwargs):
         # The HBM AXI clock (sys) must sit in [tck/4, tck/2] of the IP's stack clock (800 MHz;
         # --hybrid: 400 MHz).
@@ -264,7 +264,8 @@ class TriXiumFK33SoC(SoCCore):
                 with_dnstream            = True,
                 with_attnstream          = True,
                 with_softmax             = with_softmax, # Unit 14: the attention softmax off the CPU.
-                hadamard_lanes           = 16,
+                hadamard_lanes           = hadamard_lanes,
+                hadamard_kernels         = hadamard_kernels,
                 silu_ways                = silu_ways,
                 # Without the vector unit the restore sums the FFN down's two K-segments
                 # (unit 8 ABI 1.1): ~30k LUTs back (2026-11-30).
@@ -397,6 +398,8 @@ def main():
     parser.add_target_argument("--with-softmax",    action="store_true",                                     help="--hybrid: the attention softmax on unit 14 (scores, softmax and values in one list; the CPU's softmax grows with the context).")
     parser.add_target_argument("--dn-sublanes",     default=1,       type=int,                               help="--hybrid: DeltaNet stream sub-lanes per channel (2: a head per 512 clocks, on the three-stage FP32 adder).")
     parser.add_target_argument("--silu-ways",       default=2,       type=int,                               help="--hybrid: unit 11's kernels in lockstep (elements per clock x 2).")
+    parser.add_target_argument("--hadamard-lanes",  default=16,      type=int,                               help="--hybrid: unit 3's butterflies per clock (32: one input beat per clock, ~2x faster blocks).")
+    parser.add_target_argument("--hadamard-kernels", default=1,      type=int,                               help="--hybrid: unit 3's kernels (2: alternate blocks, needs --hadamard-lanes 32).")
     parser.add_target_argument("--reader-slots",    action="store_true",                                     help="--hybrid: the HBM readers reorder in their output RAM (no per-ID landing FIFOs, ~16k LUTs).")
     parser.add_target_argument("--no-vecunit",      action="store_true",                                     help="--hybrid: no vector unit (the restore sums the K-segments, ~30k LUTs).")
     parser.add_target_argument("--hybrid",          action="store_true",                                     help="The 27B's build: scratchpad units, DeltaNet and attention streams, 5-trit codes, the 8 GB as one memory, HBM at 400 MHz.")
@@ -438,6 +441,8 @@ def main():
         pipe_clk_freq    = args.pipe_clk_freq,
         dn_sublanes      = args.dn_sublanes,
         silu_ways        = args.silu_ways,
+        hadamard_lanes   = args.hadamard_lanes,
+        hadamard_kernels = args.hadamard_kernels,
         with_vecunit     = not args.no_vecunit,
         reader_slots     = args.reader_slots,
         **parser.soc_argdict)

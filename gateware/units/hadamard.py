@@ -316,7 +316,8 @@ class HadamardScratchpad(LiteXModule):
     before accepting a command. Failure/cancel invalidates the entire output,
     including already-written prefixes. Only done publishes successful results.
     """
-    def __init__(self, scratchpad_size=256*1024, block_size=1024, lanes=32, re_covers_we=False):
+    def __init__(self, scratchpad_size=256*1024, block_size=1024, lanes=32, re_covers_we=False,
+                 kernels=1):
         if scratchpad_size < 32 or scratchpad_size > 256*1024 or scratchpad_size % 32:
             raise ValueError("scratchpad_size must be 32-byte aligned and within the 13-bit "
                              "client address space")
@@ -328,6 +329,11 @@ class HadamardScratchpad(LiteXModule):
         # per word): ~1.5k -> ~0.4k clocks per 1,024-element block.
         if lanes not in (8, 16, 32):
             raise ValueError("lanes must be 8, 16 or 32")
+        # kernels=2: two kernels take alternate blocks, a block loading and computing while the
+        # previous one is written out (~load + stages per block instead of load + stages +
+        # output). Streamed input only (32 lanes, blocks <= 1,024).
+        if kernels not in (1, 2) or (kernels == 2 and (lanes != 32 or block_size > 1024)):
+            raise ValueError("kernels must be 1, or 2 with 32 lanes and blocks <= 1,024")
 
         # Command / status.
         self.cmd          = stream.Endpoint(HADAMARD_COMMAND)
@@ -410,6 +416,10 @@ class HadamardScratchpad(LiteXModule):
                      ("stats", "signs"), ("stats", "dst")):
             overlaps.append((getattr(self.cmd, a) < ends[b]) & (getattr(self.cmd, b) < ends[a]))
         self.comb += overlap_bad.eq(reduce(or_, overlaps))
+        if kernels == 2:
+            self._pipelined(captured, half, src_beats, sign_beats, dst_beats, last_in, nsb,
+                            block_size, config_bad, bounds_bad, overlap_bad, re_covers_we)
+            return
 
         # Datapath: scratchpad reads -> kernel -> int32 output beats and the block absmax.
         self.comb += [
@@ -543,6 +553,146 @@ class HadamardScratchpad(LiteXModule):
                     state.eq(FINISH),
                 ).Else(block.eq(block + 1), in_word.eq(0), out_word.eq(0), out_sub.eq(0),
                        state.eq(START)),
+                FINISH: [self.done.eq(1), state.eq(IDLE)],
+            })),
+        )
+
+    def _pipelined(self, captured, half, src_beats, sign_beats, dst_beats, last_in, nsb,
+                   block_size, config_bad, bounds_bad, overlap_bad, re_covers_we):
+        # Two kernels, alternate blocks: an input side (signs, then the block's words streamed
+        # into kernel iblock % 2) runs ahead of the output side (kernel block % 2's int32 beats,
+        # then its stats word) by at most one block, so a kernel restarts only after the output
+        # side has written its stats (its absmax holds until the next command).
+        L, bpw = 32, 4
+        core1 = IntegerHadamard(block_size=block_size, lanes=L, re_covers_we=re_covers_we)
+        self.core1 = core1
+        cores = [self.core, core1]
+        IDLE, OUTPUT, STATS, NEXT, FINISH, FAILED = range(6)
+        I_IDLE, I_START, I_SIGNS, I_STREAM = range(4)
+        state  = Signal(3, reset=IDLE)
+        istate = Signal(2, reset=I_IDLE)
+        block, iblock = Signal(16), Signal(16)      # output / input block
+        out_word = Signal(max=block_size//8)
+        out_sub  = Signal(2)
+        issue      = Signal(max=block_size//L + 1)
+        sign_pend  = Signal()
+        sign_shift = Signal(block_size, reset_less=True)
+        data_pend  = Signal()
+        data_last  = Signal(reset_less=True)
+        osel, isel = block[0], iblock[0]
+        running = (state == OUTPUT) | (state == STATS) | (state == NEXT)
+        stop    = self.cancel | (state == FAILED)
+
+        o_valid  = Mux(osel, core1.source.valid, self.core.source.valid)
+        o_data   = Mux(osel, core1.source.data, self.core.source.data)
+        o_done   = Mux(osel, core1.done, self.core.done)
+        o_absmax = Mux(osel, core1.absmax, self.core.absmax)
+        i_ready  = Mux(isel, core1.cmd.ready, self.core.cmd.ready)
+        # The next input block may start: its kernel idle and at most one block ahead.
+        i_go     = i_ready & ((iblock - block) < 2)
+        in_fire  = data_pend & (istate == I_STREAM)
+        for k, c in enumerate(cores):
+            self.comb += [
+                c.cancel.eq(stop),
+                c.cmd.valid.eq((istate == I_START) & (isel == k) & running & i_go & ~self.cancel),
+                c.cmd.inverse.eq(captured["inverse"]),
+                c.cmd.half.eq(half),
+                c.sink.valid.eq(in_fire & (isel == k) & ~self.cancel),
+                c.sink.data.eq(self.sp_rd_dat[:8*L]),
+                c.sink.negate.eq(sign_shift[:L]),
+                c.sink.last.eq(data_last),
+                c.source.ready.eq((state == OUTPUT) & (osel == k) & self.sp_wr_gnt &
+                                  (out_sub == bpw - 1) & ~self.cancel),
+            ]
+        self.comb += [
+            self.cmd.ready.eq((state == IDLE) & ~self.cancel),
+            self.busy.eq(state != IDLE),
+            self.sp_rd_req.eq((((istate == I_SIGNS) & (issue < sign_beats)) |
+                               ((istate == I_STREAM) & (issue <= last_in))) & running & ~self.cancel),
+            self.sp_rd_adr.eq(Mux(istate == I_SIGNS,
+                (captured["signs"] >> 5) + iblock*sign_beats + issue,
+                (captured["src"] >> 5) + iblock*src_beats + issue)),
+            self.sp_wr_req.eq(((state == OUTPUT) & o_valid | (state == STATS)) & ~self.cancel),
+            self.sp_wr_adr.eq(Mux(state == STATS,
+                (captured["stats"] >> 5) + (block >> 3),
+                (captured["dst"] >> 5) + block*dst_beats + out_word)),
+            self.sp_wr_we.eq(Mux(state == STATS, C(1, 8) << block[:3], 0xff)),
+        ]
+        ow = self.core.output_width
+        for lane in range(8):
+            value = Signal((ow, True))
+            wide = Signal((32, True))
+            self.comb += [value.eq(Array(o_data[(8*sub + lane)*ow:(8*sub + lane + 1)*ow]
+                                         for sub in range(bpw))[out_sub]),
+                          wide.eq(value),
+                          self.sp_wr_dat[32*lane:32*(lane+1)].eq(
+                              Mux(state == STATS, o_absmax, wide))]
+
+        # Input side.
+        self.sync += [
+            If(stop,
+                sign_pend.eq(0), data_pend.eq(0),
+            ).Else(
+                sign_pend.eq(self.sp_rd_req & (istate == I_SIGNS)),
+                data_pend.eq(self.sp_rd_req & (istate == I_STREAM)),
+            ),
+            If(self.sp_rd_req, data_last.eq(issue == last_in)),
+            If(sign_pend,
+                If(half,
+                    sign_shift.eq(Cat(sign_shift[256:block_size//2], self.sp_rd_dat,
+                                      sign_shift[block_size//2:])) if block_size >= 512 else [],
+                ).Else(
+                    sign_shift.eq(Cat(sign_shift[256:], self.sp_rd_dat) if nsb > 1 else
+                                  self.sp_rd_dat)),
+            ).Elif(in_fire,
+                sign_shift.eq(sign_shift >> L)),
+            If(stop | ~running,
+                If(~((state == IDLE) & self.cmd.valid & self.cmd.ready), istate.eq(I_IDLE)),
+            ).Else(Case(istate, {
+                I_START: If(i_go, issue.eq(0), istate.eq(I_SIGNS)),
+                I_SIGNS: If(self.sp_rd_req,
+                    issue.eq(issue + 1),
+                ).Elif(~sign_pend,
+                    issue.eq(0), istate.eq(I_STREAM)),
+                I_STREAM: [
+                    If(self.sp_rd_req, issue.eq(issue + 1)),
+                    If(in_fire & data_last,
+                        If(iblock == captured["blocks"] - 1,
+                            istate.eq(I_IDLE),
+                        ).Else(iblock.eq(iblock + 1), istate.eq(I_START))),
+                ],
+            })),
+        ]
+
+        # Output side and control.
+        self.sync += If(self.cancel,
+            state.eq(IDLE), self.done.eq(0), self.error.eq(0),
+            self.blocks_done.eq(0), self.output_beats.eq(0),
+        ).Else(
+            self.done.eq(0),
+            If((self.core.error | core1.error) & (state != IDLE),
+                self.error.eq(self.error | 8), state.eq(FAILED),
+            ).Else(Case(state, {
+                IDLE: If(self.cmd.valid & self.cmd.ready,
+                    *[value.eq(getattr(self.cmd, name)) for name, value in captured.items()],
+                    block.eq(0), iblock.eq(0), out_word.eq(0), out_sub.eq(0),
+                    self.blocks_done.eq(0), self.output_beats.eq(0),
+                    self.error.eq(Cat(config_bad, bounds_bad, overlap_bad)),
+                    If(config_bad | bounds_bad | overlap_bad,
+                        state.eq(FAILED),
+                    ).Else(state.eq(OUTPUT), istate.eq(I_START)),
+                ),
+                OUTPUT: [
+                    If(o_valid & self.sp_wr_gnt,
+                        out_word.eq(out_word + 1), self.output_beats.eq(self.output_beats + 1),
+                        out_sub.eq(Mux(out_sub == bpw - 1, 0, out_sub + 1))),
+                    If(o_done, state.eq(STATS)),
+                ],
+                STATS: If(self.sp_wr_gnt,
+                    self.blocks_done.eq(self.blocks_done + 1), state.eq(NEXT)),
+                NEXT: If(block == captured["blocks"] - 1,
+                    state.eq(FINISH),
+                ).Else(block.eq(block + 1), out_word.eq(0), out_sub.eq(0), state.eq(OUTPUT)),
                 FINISH: [self.done.eq(1), state.eq(IDLE)],
             })),
         )

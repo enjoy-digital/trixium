@@ -1325,6 +1325,18 @@ void hybrid_stats_print(void)
                    (unsigned long)HP->fwd_weight_beats, (unsigned long)fwd,
                    (unsigned long)(fwd/HP->fwd_weight_beats),
                    (unsigned long)((fwd*100/HP->fwd_weight_beats) % 100));
+#ifdef DN_STATE_HW
+            // The DeltaNet state streams too: every head's matrix read and written back per
+            // forward (the KV cache, growing with the context, is not counted).
+            if (dn_hw && HP->dnstream_active) {
+                uint64_t sb = 2ull*(uint64_t)n_dn*(uint64_t)nv*DN_STREAM_BEATS;
+                uint64_t fl = HP->fwd_weight_beats + sb;
+                printf("floor+state: %lu MB DeltaNet state read+written = %lu cycles; weights+state "
+                       "%lu cycles, instrumented forward = %lu.%02lux\n",
+                       (unsigned long)(sb*32*(uint64_t)n_ch >> 20), (unsigned long)sb,
+                       (unsigned long)fl, (unsigned long)(fwd/fl), (unsigned long)((fwd*100/fl) % 100));
+            }
+#endif
         }
         const struct resident_state *R = resident_state();
         if (R->prepares || R->matvecs || R->fallbacks)

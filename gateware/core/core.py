@@ -54,6 +54,7 @@ class TriXiumConfig:
     with_softmax: bool             = False # Unit 14: the attention softmax (exact exp) over the scores.
     norm_rope: bool                = True  # Unit 12's RoPE stage (off: CPU RoPE, norm ABI 1.1).
     hadamard_lanes: int            = 32    # Unit 1 butterflies per clock (8, 16, 32).
+    hadamard_kernels: int          = 1     # 2: alternate blocks on two kernels (32 lanes).
     silu_ways: int                 = 4     # Unit 11 kernels in lockstep (elements per clock/2).
     scratchpad_xpm: bool           = False # Xilinx: the scratchpad as an explicit XPM block RAM.
     efinix_ram: bool               = False # Efinix: RAM port forms Efinity maps (read enables covering writes).
@@ -209,7 +210,8 @@ class TriXiumCore(LiteXModule):
         if config.with_hadamard:
             self.hadamard = ClockDomainsRenamer("eng")(
                 HadamardScratchpad(config.scratchpad_size, lanes=config.hadamard_lanes,
-                                   re_covers_we=config.efinix_ram))
+                                   re_covers_we=config.efinix_ram,
+                                   kernels=config.hadamard_kernels))
             sp_clients.append(self.hadamard)
             extensions.append(("hadamard", self.hadamard))
             self.add_constant("TRIXIUM_HAS_HADAMARD")
