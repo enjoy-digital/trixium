@@ -360,6 +360,38 @@ def test_hadamard_half_blocks_on_the_1024_unit(lanes, kernels, inverse):
     run_simulation(dut, bench())
 
 
+@pytest.mark.slow
+def test_hadamard_inverse_at_the_ffn_width():
+    """The signs-after-the-transform projections (the Loyal 27B): inverse mode on the 17 blocks of
+    a 17,408-wide input, streamed at 32 lanes. (run_command checks one stats beat: 8 blocks.)"""
+    size, blocks = 1024, 17
+    src, signs, dst, stats = 0x0, 0x4800, 0x5800, 0x17000
+    dut = RotationSP(size=0x18000, block_size=size, lanes=32)
+    rng = random.Random(17)
+    values = [rng.randrange(-127, 128) for _ in range(blocks*size)]
+    sg     = [rng.choice([-1, 1]) for _ in values]
+    def bench():
+        for beat in range(blocks*size//32):
+            yield dut.sp.mem[src//32 + beat].eq(packed(values[beat*32:(beat+1)*32], 8))
+        for beat in range(blocks*size//256):
+            yield dut.sp.mem[signs//32 + beat].eq(sum((s < 0) << i for i, s in enumerate(sg[beat*256:(beat+1)*256])))
+        yield from submit(dut, src=src, signs=signs, dst=dst, stats=stats, blocks=blocks, inverse=True, half=False)
+        for _ in range(blocks*2000):
+            yield
+            if (yield dut.unit.done):
+                break
+        assert (yield dut.unit.blocks_done) == blocks and not (yield dut.unit.error)
+        for b in range(blocks):
+            want = dense(values[b*size:(b+1)*size], sg[b*size:(b+1)*size], True)
+            got  = []
+            for beat in range(size//8):
+                got += unpacked((yield dut.sp.mem[(dst + b*size*4)//32 + beat]), 32, 8)
+            assert got == want, b
+            stat = unpacked((yield dut.sp.mem[stats//32 + b//8]), 32, 8)[b % 8]
+            assert stat == max(map(abs, want))
+    run_simulation(dut, bench())
+
+
 @pytest.mark.parametrize('kernels', [1, 2])
 @pytest.mark.parametrize('inverse', [False, True])
 def test_hadamard_shared_scratchpad_words_signs_bounds_and_reuse(inverse, kernels):

@@ -14,7 +14,7 @@ Bonsai 1.7B and 8B (16 channels, HBM at 800 MHz, sys = HBM AXI clock = 212.5 MHz
 the CPU, Vivado directives and timing gate it shipped with. Board bring-up and operation:
 doc/boards.md.
 
---hybrid is the Ternary-Bonsai-2 / 2.5 27B's build (not run on the card yet): the XCU1525's
+--hybrid is the 27Bs' build (Ternary-Bonsai-2.5, Loyal 6GB): the XCU1525's
 scratchpad units and streams, 5-trit weight codes, the whole 8 GB as one memory (the CPU's
 256 MB at the bottom, sixteen 492 MB channel windows above), and the HBM at 400 MHz so that its
 AXI clock is the units' 125 MHz.

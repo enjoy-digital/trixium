@@ -759,6 +759,16 @@ static void matvec_q(const struct bons_entry *e, int e8, float *dst)
         infer_matvec_f_quantized(e, e8, dst);
 }
 
+// The LM head's input is rotated unless the head is in the plain basis (the Loyal models).
+static int head_rot(void) { return !(H->hyb_flags & HYB_HEAD_PLAIN); }
+
+// The matvec of a weight in the plain basis.
+static void proj_plain_f(const struct bons_entry *e, const float *src, float *dst)
+{
+    if (resident_prepare_matvec(src, infer_matvec_cols(e), 0, e, dst))
+        infer_matvec_f(e, src, dst);
+}
+
 // A projection with a folded weight: rotate the input, then the matvec.
 static void proj_f(const struct bons_entry *e, const float *src, float *dst)
 {
@@ -833,7 +843,8 @@ int hybrid_init(void)
         return -1;
     }
     embed_restore_off();
-    if (H->hadamard_block && !model_entry_kind(ROLE_TOK_EMB16, 0, KIND_NORM16)) {
+    if (H->hadamard_block && !model_entry_kind(ROLE_TOK_EMB16, 0, KIND_NORM16) &&
+        !model_entry_kind(ROLE_TOK_EMB, 0, KIND_Q2K)) {   // (Q2_K rows are plain: embed_row_q2k.)
         // A 1 GB board's image: each embedding row is restored on the CPU (embed_row_restore).
         int wi = -1;
         for (int i = 0; i < 4; i++) if ((int)H->hadamard_widths[i] == n_embd) wi = i;
@@ -2746,7 +2757,7 @@ static int lm_head_list(const struct bons_entry *head, float *dst)
         return -1;
     rl_begin_keyed(0x0B000000u | (chunk/32u & 0x7FFu) << 1 | (uint32_t)rl_rsf_is(hb),
                    (uint32_t)(uintptr_t)head | pf_key(), (uint32_t)(uintptr_t)dst);
-    rl_prepare_pf(hb, (uint32_t)n_embd, 1, head, 0, head->rows < chunk ? head->rows : chunk);
+    rl_prepare_pf(hb, (uint32_t)n_embd, head_rot(), head, 0, head->rows < chunk ? head->rows : chunk);
     if (!HP->logits_clean) {                  // CPU-written lines must not land over the stores
         flush_cpu_dcache_range(dst, (size_t)head->rows*4u);
         HP->logits_clean = 1;
@@ -2810,7 +2821,7 @@ static int lm_head_argmax(const struct bons_entry *head, float *dst)
                        (uint32_t)rl_rsf_is(hb), (uint32_t)(uintptr_t)head | pf_key() | (uint32_t)st << 1,
                        (uint32_t)(uintptr_t)dst);
         if (!r0 && !reran)
-            rl_prepare_pf(hb, (uint32_t)n_embd, 1, head, 0, rows);
+            rl_prepare_pf(hb, (uint32_t)n_embd, head_rot(), head, 0, rows);
         rl_matvec_rows(head, r0, rows, RS_Y_ADDR, RS_F_ADDR);
         if (st)
             for (uint32_t c = 0; c < nch; c++)    // channel c's rpc rows: model rows c*per + r0/nch + j
@@ -2880,7 +2891,10 @@ static int head_argmax(uint64_t t0)
 #endif
     if (!head_done) {
         hb_materialize();
-        proj_f(head, hb, logits);
+        if (H->hadamard_block && !head_rot())
+            proj_plain_f(head, hb, logits);
+        else
+            proj_f(head, hb, logits);
         HP->logits_clean = 0;            // CPU-written: lm_head_argmax flushes it first
     }
     infer_dbg_f32("logits", -1, logits, H->vocab);

@@ -226,6 +226,7 @@ struct resident_state {
     uint32_t gate_fixups;
     const void *keep_dst;           // resident_keep_rsf
     uint8_t half;                   // The image's block is half the unit's (512 on 1,024).
+    uint8_t rot_post;               // The rotation signs multiply after the transform (HYB_ROT_POST).
 };
 struct resident_state *resident_state(void);
 void resident_stats_reset(void);

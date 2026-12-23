@@ -73,6 +73,7 @@ ACC_BITS    = 48
 RESULT_BITS = 32
 GS_MAX      = 128*127     # Max |group_sum|, ternary mode (128 lanes x |x8|).
 GS_MAX_Q8   = 32*127*127  # Max |group_sum|, Q8 row-dot mode (32 lanes x |w8|x|x8|).
+GS_MAX_Q8_FULL = 32*128*127 # The same with -128 weights (qformats.q3_k_to_q8).
 
 def choose_scale_bias(e16_all, target_top=12):
     """Pick B so max(e16) + B == target_top: largest-scale groups get a 12-bit left shift,

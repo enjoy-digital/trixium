@@ -959,10 +959,39 @@ quantize:;
     return e16min + er_fexp + r;
 }
 
+// A plain Q2_K embedding row (KIND_Q2K, the Loyal models; model/qformats.py q2_k_dequant): per
+// 256 weights 16 bytes of scale (low nibble) | min (high nibble), one per 16 weights, 64 bytes of
+// 2-bit codes, fp16 d and dmin. w = d*scale*q - dmin*min: exact products, one fp32 rounding.
+static void embed_row_q2k(const struct bons_entry *e, int row, float *dst)
+{
+    uint32_t bytes = 84u*(e->cols/256u), rb = (bytes + 31u)/32u, rpc = e->rows/(uint32_t)n_ch;
+    uint8_t *buf = (uint8_t *)TRIXIUM_EMB16_ROW_ADDR;      // 16 KB: rows of up to 49,152 weights.
+    engine_fetch((uint8_t)((uint32_t)row/rpc),
+                 TRIXIUM_CHAN_WEIGHT_BASE + (e->chan_base_beats + (uint64_t)((uint32_t)row % rpc)*rb)*32,
+                 rb, SP_XR);
+    engine_store(0, (uint32_t)((uintptr_t)buf - MAIN_RAM_BASE + TRIXIUM_MEM_CPU_OFFSET), rb, SP_XR);
+    invd_cpu_dcache_range(buf, rb*32u);
+    for (uint32_t b = 0; b < e->cols/256u; b++, buf += 84, dst += 256) {
+        const uint16_t *dd = (const uint16_t *)(buf + 80);
+        float d = fp16_to_float(dd[0]), dmin = fp16_to_float(dd[1]);
+        for (int g = 0; g < 16; g++) {
+            const uint8_t *qs = buf + 16 + (g/8)*32 + (g & 1)*16; // Weight 16g + j: bit pair (g%8)/2.
+            int   sh = 2*((g & 7) >> 1);
+            float s  = d*(float)(buf[g] & 15), m = dmin*(float)(buf[g] >> 4), v[4];
+            for (int q = 0; q < 4; q++) v[q] = s*(float)q - m;
+            for (int j = 0; j < 16; j++) dst[g*16 + j] = v[(qs[j] >> sh) & 3];
+        }
+    }
+}
+
 int infer_embed_f(int token, float *dst)
 {
     const struct bons_entry *emb = model_entry(ROLE_TOK_EMB, 0);
     if (!emb) return -1;
+    if (emb->kind == KIND_Q2K) {
+        embed_row_q2k(emb, token, dst);
+        return 0;
+    }
     er_fdst = dst; er_fdone = 0;
     int e = embed_row_fetch(emb, token, SP_XR);
     er_fdst = NULL;

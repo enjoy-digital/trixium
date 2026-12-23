@@ -1196,7 +1196,7 @@ static void chat_cmd(char *args)
             continue;
         }
         struct chat_result res;
-        printf("bonsai> ");
+        printf("model> ");
         chat_turn(line, nmax, chat_putbytes, &res);
         if (res.restarted)
             printf("\n(context full: conversation restarted)");

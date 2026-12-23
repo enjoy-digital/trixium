@@ -48,6 +48,7 @@ KIND_Q8      = 1 # int8 quants, group=32, w = q*scale.
 KIND_F16     = 2 # Raw fp16 rows (no scales).
 KIND_F32     = 3 # Raw fp32 rows (no scales; norms etc, consumed by CPU/vector unit).
 KIND_TERNARY5 = 5 # KIND_TERNARY's codes stored 5 trits per byte (with_trit5 engines).
+KIND_Q2K     = 6 # Raw ggml Q2_K rows (84 bytes per 256 weights), decoded by the CPU: token embedding.
 KIND_NORM16  = 4 # int16 rows; for the ".w16" norm companions the entry's bias byte is the
                  # tensor's exponent (int8): w = q * 2^bias. Rope/embedding NORM16 rows keep
                  # their own fixed formats and bias 0.
@@ -70,6 +71,7 @@ KIND_NAMES = {
     KIND_F32     : "f32",
     KIND_NORM16  : "norm16",
     KIND_TERNARY5: "ternary5",
+    KIND_Q2K     : "q2k",
 }
 
 KIND_GROUP = {
@@ -92,6 +94,9 @@ FLAG_KSEG       = 0x02 # One K-segment of a matvec too wide for one engine op: t
                        # (the 27B's FFN down projection: K = 17408 > the op's 14-bit cols and
                        # the 16 KB int8 input buffer).
 KSEG_MAX        = 16384  # The widest K one engine op takes.
+# The pipes hold one row's scales in 8 beats of 16 (gateware/core/pipe.py scale_ram): group g + 128 of a
+# wider Q8 row lands on group g's scale. Such rows must repeat them (convert.py share_wrapped_scales).
+SCALES_PER_ROW  = 128
 KSEG_MAX_Q8     = 255*32 # Q8: one code beat per 32 columns, 8-bit cbeats.
 
 # Tensor Roles -------------------------------------------------------------------------------------
@@ -188,7 +193,7 @@ def row_groups(cols, kind):
 
 def scale_beats(cols, kind):
     """Beats of fp16 group scales prepended to each row (0 for f16/f32/norm16 rows)."""
-    if kind in (KIND_F16, KIND_F32, KIND_NORM16):
+    if kind in (KIND_F16, KIND_F32, KIND_NORM16, KIND_Q2K):
         return 0
     return ceil_div(row_groups(cols, kind), SCALES_PER_BEAT)
 
@@ -204,6 +209,9 @@ def code_beats(cols, kind):
         return ceil_div(4*cols, BEAT_BYTES)
     if kind == KIND_NORM16:
         return ceil_div(2*cols, BEAT_BYTES)
+    if kind == KIND_Q2K:
+        assert cols % 256 == 0, cols
+        return ceil_div(84*(cols//256), BEAT_BYTES)
     raise ValueError(kind)
 
 def mem_code_beats(cols, kind):
@@ -250,18 +258,25 @@ BONS_NAME_BYTES  = 24  # Entry name field; longer names are stored truncated.
 # 112: 2 x u64 layer_types  (bit l set = layer l is Gated DeltaNet; 128 layers)
 # 128: u16 dn_v_heads 130: u16 dn_k_heads 132: u16 dn_k_dim 134: u16 dn_v_dim 136: u16 dn_conv
 # 138: u16 rope_dims (0 = whole head)     140: u16 hadamard_block (0 = plain basis)
-# 142: u8 attn_gated  143: u8 hyb_flags (bit 0: the emb16 rows are un-rotated)
+# 142: u8 attn_gated  143: u8 hyb_flags (bit 0: the emb16 rows are un-rotated; bit 1: the
+#      rotation signs multiply after the transform; bit 2: the LM head is in the plain basis)
 # 144: 4 x u32 hadamard_widths (the ROLE_HADAMARD tensors, by layer index)
-# 160: u8 reserved (0)                     161: pad to 4096.
+# 160: u8 reserved (0)                     161: pad to 164.
+# 164: char[40] the model's name (ASCII, NUL padded; empty = unnamed)  204: pad to 4096.
 _HEADER_FMT        = "<IIIIIIIIIIfIIIIIQII32s"
 _HEADER_V3_FMT     = "<QQHHHHHHHBBIIII"
 _HEADER_V3_OFF     = 112
 HYB_EMB16_RESTORED = 0x01
+HYB_ROT_POST       = 0x02
+HYB_HEAD_PLAIN     = 0x04
 
 MODE_HOST_OWNED = 0
 MODE_FW_OWNED   = 1
 
-def pack_header(cfg, n_channels, n_tensors, payload_beats, table_crc32, tokenizer_sha256=b""):
+_HEADER_TITLE_OFF  = 164
+_HEADER_TITLE_SIZE = 40
+
+def pack_header(cfg, n_channels, n_tensors, payload_beats, table_crc32, tokenizer_sha256=b"", title=""):
     table_offset   = BONS_HEADER_SIZE
     table_size     = ceil_div(n_tensors*BONS_ENTRY_SIZE, BONS_HEADER_SIZE)*BONS_HEADER_SIZE
     payload_offset = BONS_HEADER_SIZE + table_size
@@ -278,13 +293,18 @@ def pack_header(cfg, n_channels, n_tensors, payload_beats, table_crc32, tokenize
             lt |= 1 << l
     widths = sorted(cfg.hadamard_signs) if getattr(cfg, "hadamard_signs", None) else []
     assert len(widths) <= 4
+    hyb_flags = 0
+    if cfg.hadamard_block:
+        hyb_flags = (HYB_EMB16_RESTORED | (HYB_ROT_POST if cfg.hadamard_post else 0) |
+                     (0 if cfg.head_rotated else HYB_HEAD_PLAIN))
     hdr += struct.pack(_HEADER_V3_FMT,
         lt & ((1 << 64) - 1), lt >> 64,
         cfg.dn_num_v_heads, cfg.dn_num_k_heads, cfg.dn_k_head_dim, cfg.dn_v_head_dim,
         cfg.dn_conv_kernel, cfg.rope_dims, cfg.hadamard_block,
-        1 if cfg.attn_gated else 0, HYB_EMB16_RESTORED if cfg.hadamard_block else 0,
+        1 if cfg.attn_gated else 0, hyb_flags,
         *(widths + [0]*(4 - len(widths))))
     hdr += struct.pack("<B", 0) # Reserved.
+    hdr  = hdr.ljust(_HEADER_TITLE_OFF, b"\x00") + title.encode("ascii", "replace")[:_HEADER_TITLE_SIZE - 1]
     return hdr.ljust(BONS_HEADER_SIZE, b"\x00")
 
 def unpack_header(data):
@@ -306,6 +326,8 @@ def unpack_header(data):
         hdr["dn_conv_kernel"], hdr["rope_dims"], hdr["hadamard_block"] = v3[2:9]
     hdr["attn_gated"], hdr["hyb_flags"] = v3[9], v3[10]
     hdr["hadamard_widths"] = tuple(w for w in v3[11:15] if w)
+    title = data[_HEADER_TITLE_OFF:_HEADER_TITLE_OFF + _HEADER_TITLE_SIZE] if hdr["version"] >= 3 else b""
+    hdr["title"] = bytes(title).split(b"\x00")[0].decode("ascii", "replace")
     return hdr
 
 # Tensor table entry (64 B):

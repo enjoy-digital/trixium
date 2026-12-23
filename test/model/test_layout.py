@@ -106,3 +106,21 @@ def test_tiny_image_roundtrip(tmp_path):
                               reader.tensor_channel_bytes("token_embd.weight", 1))
     assert np.array_equal(reader.tensor_channel_bytes("blk.0.attn_norm.weight", 0),
                           reader.tensor_channel_bytes("blk.0.attn_norm.weight", 1))
+
+def test_reader_tells_colliding_names_apart(tmp_path):
+    """The entry names are truncated to 24 bytes: from layer 10, a 27B's two ffn_down K-segments
+    share theirs. By table entry each one still reads back as itself."""
+    rng   = np.random.default_rng(0)
+    specs = [bons.TensorSpec(f"blk.10.ffn_down.weight.k{k}", layout.ROLE_FFN_DOWN, 10, layout.KIND_TERNARY, 32, 256,
+                scales = np.full((32, 2), 0.01*(k + 1), np.float16),
+                values = rng.integers(0, 3, (32, 256), dtype=np.uint8),
+                flags  = layout.FLAG_KSEG, kseg=k) for k in range(2)]
+    path = str(tmp_path/"k.img")
+    bons.write_image(BONSAI_TINY, specs, 2, path)
+    reader  = bons.BONSReader(path)
+    entries = sorted([e for e in reader.entries if e["role"] == layout.ROLE_FFN_DOWN], key=lambda e: e["kseg"])
+    assert len(entries) == 2 and entries[0]["name"] == entries[1]["name"]
+    for e, spec in zip(entries, specs):
+        scales, values = reader.tensor(e)
+        assert np.array_equal(values, spec.values)
+        assert np.array_equal(scales, spec.scales)

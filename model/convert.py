@@ -4,7 +4,7 @@
 # Copyright (c) 2026 Enjoy-Digital <enjoy-digital.fr>
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""trixium_convert: GGUF (PrismML PQ2_0 / legacy Q2_0 g128 / PTQ1_0) -> BONS hardware weight image.
+"""trixium_convert: GGUF (PrismML PQ2_0 / legacy Q2_0 g128 / PTQ1_0, Loyal TQ1_0) -> BONS hardware weight image.
 
 Subcommands:
   inspect  <gguf>                    - dump metadata + tensor table.
@@ -25,7 +25,7 @@ import numpy as np
 
 from model import layout
 from model.layout import (
-    KIND_TERNARY, KIND_Q8, KIND_F32, FLAG_REPLICATED,
+    KIND_TERNARY, KIND_Q8, KIND_F32, KIND_Q2K, FLAG_REPLICATED,
     ROLE_TOK_EMB, ROLE_OUT_NORM, ROLE_LM_HEAD,
     ROLE_ATTN_NORM, ROLE_ATTN_Q, ROLE_ATTN_K, ROLE_ATTN_V, ROLE_ATTN_OUT,
     ROLE_ATTN_Q_NORM, ROLE_ATTN_K_NORM,
@@ -35,6 +35,7 @@ from model.layout import (
     HBM_CHAN_STRIDE, HBM_WEIGHT_BASE,
 )
 from model import qformats
+from model import bitexact as bx
 from model.bons import TensorSpec, BONSReader, write_image, split_wide, _tensor_beats
 from model.golden import config_from_gguf, check_engine_support, hadamard_matrix
 from model.golden import hadamard_image_scales
@@ -102,14 +103,16 @@ def _hadamard_specs(cfg):
     an even power of two, 2**-floor(log2(block)/2) for an odd one (exact in fp16 either way). The runtime computes x' blockwise: block b of x' = tensor (w, b) against
     x[b*block : (b+1)*block] - one engine matvec per block with the x slice as its input,
     the tensor sharded over the channels like any other. Entry layer = width index * 256 +
-    block index (layout.hadamard_layer); the widths are listed in the header."""
+    block index (layout.hadamard_layer); the widths are listed in the header.
+    cfg.hadamard_post (x' = s*(H x)): row i = s[b*block + i]*R[i] instead."""
     block = cfg.hadamard_block
     R     = hadamard_matrix(block)*np.sqrt(float(block)) # +-1.
     specs = []
     for wi, width in enumerate(sorted(cfg.hadamard_signs)):
         s = np.asarray(cfg.hadamard_signs[width], dtype=np.float32)
         for b in range(width//block):
-            codes  = (R*s[b*block:(b + 1)*block][None, :] + 1).astype(np.uint8)
+            sb     = s[b*block:(b + 1)*block]
+            codes  = (R*(sb[:, None] if cfg.hadamard_post else sb[None, :]) + 1).astype(np.uint8)
             scales = np.full((block, block//layout.GROUP_TERNARY),
                              hadamard_image_scales(block)[0], np.float16)
             specs.append(TensorSpec(f"had.{width}.{b}", ROLE_HADAMARD, layout.hadamard_layer(wi, b),
@@ -123,7 +126,7 @@ def _spec_from_gguf(reader, name, n_channels, vocab_pad):
     flags = FLAG_REPLICATED if repl else 0
 
     if t.type_id in (qformats.GGML_Q2_0, qformats.GGML_PQ2_0, qformats.GGML_PTQ1_0,
-                     qformats.GGML_Q1_0):
+                     qformats.GGML_Q1_0, qformats.GGML_TQ1_0):
         rows, cols = t.shape
         raw = reader.tensor_bytes(name)
         # Scales now (bias/rshift need them: a few MB for the whole model); the codes
@@ -141,6 +144,10 @@ def _spec_from_gguf(reader, name, n_channels, vocab_pad):
             # Dense trits (5 per byte): same weights as PQ2_0, decoded to the same codes.
             scales = qformats.ptq1_0_scales(raw)
             unpack = lambda: qformats.ptq1_0_unpack(raw)[1]
+        elif t.type_id == qformats.GGML_TQ1_0:
+            # One scale per 256 weights: repeated for the engine's two 128-groups.
+            scales = qformats.tq1_0_scales(raw)
+            unpack = lambda: qformats.tq1_0_unpack(raw)[1]
         else:
             # 1-bit builds ("Bonsai" as opposed to "Ternary-Bonsai"): run on the ternary
             # engine via code expansion (see qformats.q1_0_to_ternary_codes).
@@ -187,6 +194,39 @@ def _spec_from_gguf(reader, name, n_channels, vocab_pad):
         return TensorSpec(name, role, layer, KIND_Q8, rows, cols, scales=scales.copy(),
                           values=values.copy(), flags=flags)
 
+    if t.type_id == qformats.GGML_Q3_K:
+        # The Loyal LM head: Q8 rows for the engine, the same weights exactly (q3_k_to_q8).
+        assert role == ROLE_LM_HEAD, name
+        rows, cols = t.shape
+        scales, values = qformats.q3_k_to_q8(reader.tensor_bytes(name))
+        scales = scales.reshape(rows, cols//layout.GROUP_Q8)
+        scales, values = share_wrapped_scales(name, scales, values.reshape(rows, cols))
+        pad = vocab_pad - rows
+        if pad:
+            scales = np.concatenate([scales, np.zeros((pad, scales.shape[1]), np.float16)])
+            values = np.concatenate([values, np.zeros((pad, cols), np.int8)])
+        spec = TensorSpec(name, role, layer, KIND_Q8, rows + pad, cols, scales=scales,
+                          values=values, flags=flags, gs_max=bx.GS_MAX_Q8_FULL)
+        check_q8_accumulator(name, scales, values, spec.bias)
+        return spec
+
+    if t.type_id == qformats.GGML_Q2_K:
+        # The Loyal token embedding: the file's rows as they are, the firmware decodes the one
+        # it looks up (infer_bfp.c embed_row_q2k). Pad rows are never looked up.
+        assert role == ROLE_TOK_EMB, name
+        rows, cols = t.shape
+        values = np.asarray(reader.tensor_bytes(name))[:rows*(cols//256)*qformats.BLOCK_Q2_K]
+        values = values.reshape(rows, -1)
+        if vocab_pad != rows:
+            values = np.concatenate([values, np.zeros((vocab_pad - rows, values.shape[1]), np.uint8)])
+        return TensorSpec(name, role, layer, KIND_Q2K, vocab_pad, cols, values=values, flags=flags)
+
+    if t.type_name == "F16":
+        # The Loyal 27B's DeltaNet head projections.
+        assert role in (ROLE_SSM_BETA, ROLE_SSM_ALPHA), name
+        w = qformats.f16_dequant(reader.tensor_bytes(name)).reshape(t.shape)
+        return _q8_head_projection(name, role, layer, w)
+
     if t.type_name == "BF16":
         # The DeltaNet head projections (beta/alpha: value heads x n_embd): Q8 rows for the
         # engine, one fp16 scale per 32 weights, rounded to nearest.
@@ -197,6 +237,53 @@ def _spec_from_gguf(reader, name, n_channels, vocab_pad):
 
     raise NotImplementedError(f"{name}: unsupported tensor type {t.type_name}")
 
+def share_wrapped_scales(name, scales, values):
+    """Q8 rows of more than SCALES_PER_ROW groups (4,096 columns): the engine reads group g's scale
+    where group g + 128's was written last, so each such pair gets one common scale (the smallest
+    that holds both) and its weights are rounded to it. The other groups are unchanged."""
+    n = scales.shape[1] - layout.SCALES_PER_ROW
+    if n <= 0:
+        return scales, values
+    assert n <= layout.SCALES_PER_ROW, name
+    rows, G = len(values), layout.GROUP_Q8
+    scales, values = scales.copy(), values.copy()
+    err = ref = 0.0
+    for r0 in range(0, rows, 8192):
+        sl = slice(r0, r0 + 8192)
+        s  = scales[sl].astype(np.float32)
+        lo, hi = slice(0, n), slice(layout.SCALES_PER_ROW, None)
+        v  = values[sl].reshape(len(s), -1, G)
+        w  = np.stack([v[:, k].astype(np.float32)*s[:, k, None] for k in (lo, hi)])
+        peak = np.abs(w).max(axis=(0, 3))
+        c  = (peak/127).astype(np.float16)
+        c  = np.where(c.astype(np.float32)*127 < peak, np.nextafter(c, np.float16(np.inf)), c)
+        cf = c.astype(np.float32)[None, :, :, None]
+        q  = np.where(cf > 0, np.rint(w/np.where(cf > 0, cf, 1)), 0).clip(-127, 127)
+        err += float(((q*cf - w)**2).sum()); ref += float((w**2).sum())
+        for i, k in enumerate((lo, hi)):
+            v[:, k] = q[i].astype(np.int8)
+            scales[sl, k] = c
+        values[sl] = v.reshape(len(s), -1)
+    if rows > 4096:
+        print(f"  {name}: {2*n} of {scales.shape[1]} scale groups per row share a scale "
+              f"(relative rounding error there {np.sqrt(err/max(ref, 1e-30)):.2e})")
+    return scales, values
+
+def check_q8_accumulator(name, scales, values, bias, block=8192):
+    """Refuses Q8 rows some int8 input could overflow the engine's int48 accumulator with: the
+    exact bound, 127*sum(|w8|*|m11| << (e16 + B)) per row. The format's own worst case (5,120
+    full-scale weights) exceeds it, the Loyal head is a factor of 5 below. Returns the bound."""
+    worst = 0.0
+    for r0 in range(0, len(values), block):
+        v = np.abs(values[r0:r0 + block].astype(np.int16)).reshape(-1, scales.shape[1], layout.GROUP_Q8)
+        m11, e16 = bx.fp16_decompose(scales[r0:r0 + block])
+        row = (v.sum(axis=2)*np.abs(m11).astype(np.float64)*np.exp2((e16 + bias).astype(np.float64))).sum(axis=1)
+        worst = max(worst, 127*float(row.max()))
+    if worst >= 2.0**(bx.ACC_BITS - 1):
+        raise ValueError(f"{name}: Q8 rows can overflow the engine's accumulator "
+                         f"(2^{np.log2(worst):.1f} >= 2^{bx.ACC_BITS - 1})")
+    return worst
+
 def _q8_head_projection(name, role, layer, w):
     """A DeltaNet head projection (beta/alpha: value heads x n_embd) as Q8 rows for the engine:
     one fp16 scale per 32 weights, rounded to nearest."""
@@ -206,12 +293,34 @@ def _q8_head_projection(name, role, layer, w):
     scales = (amax/127.0).astype(np.float16)
     sc     = scales.astype(np.float32)[:, :, None]
     q      = np.where(sc > 0, np.round(g/np.where(sc > 0, sc, 1.0)), 0).clip(-127, 127)
-    return TensorSpec(name, role, layer, KIND_Q8, rows, cols, scales=scales,
-                      values=q.reshape(rows, cols).astype(np.int8), flags=0)
+    scales, values = share_wrapped_scales(name, scales, q.reshape(rows, cols).astype(np.int8))
+    return TensorSpec(name, role, layer, KIND_Q8, rows, cols, scales=scales, values=values, flags=0)
+
+def stream_layout_ctx(cfg, n_channels, weights, window, min_ctx=256):
+    """The context (max_ctx, halved as needed) at which everything the firmware's hybrid_init
+    places in a channel window fits: weights (bytes, the derived int16 norms included), the KV
+    reserve, the two DeltaNet state sets and the attention stream's K/V rows. Past the window the
+    firmware drops the attention stream (CPU attention: slower, other rounding)."""
+    ctx = cfg.max_ctx
+    while True:
+        slots = (ctx + n_channels - 1)//n_channels
+        total = (weights + cfg.n_layer*cfg.n_kv_head*2*slots*(1 + cfg.head_dim//32)*32
+                 + 2*layout.deltanet_state_bytes_per_channel(cfg, n_channels)
+                 + (cfg.n_layer - cfg.n_dn_layers)*2*slots*(cfg.n_kv_head*cfg.head_dim//8)*32 + 3*4096)
+        if total <= window:
+            break
+        if ctx//2 < min_ctx:
+            print(f"  NOTE: the attention stream does not fit the {_mb(window)} window, even at {ctx} positions")
+            return cfg.max_ctx
+        ctx //= 2
+    if ctx != cfg.max_ctx:
+        print(f"  context {cfg.max_ctx} -> {ctx}: state sets and attention K/V fit the {_mb(window)} window")
+    return ctx
 
 def convert(gguf_path, n_channels, out_path, manifest_path=None, tokenizer_path=None,
             max_layers=None, check=False, emb16=True, chan_stride=None, weight_base=None,
-            window=None, window_reserve=0, kseg_max=layout.KSEG_MAX, trit5=False):
+            window=None, window_reserve=0, kseg_max=layout.KSEG_MAX, trit5=False,
+            stream_layout=False, title=""):
     reader = GGUFReader(gguf_path)
     cfg    = config_from_gguf(reader)
     try:
@@ -242,12 +351,18 @@ def convert(gguf_path, n_channels, out_path, manifest_path=None, tokenizer_path=
         names.append("output.weight")
 
     specs = [_spec_from_gguf(reader, name, n_channels, vocab_pad) for name in names]
+    if any(spec.kind == KIND_Q2K for spec in specs):
+        emb16 = False # The firmware decodes the Q2_K rows.
+    elif cfg.hadamard_block and not cfg.emb_rotated:
+        raise NotImplementedError("a plain token embedding next to rotated weights: Q2_K only")
     if cfg.hadamard_block:
         # An odd power-of-two block (the 2B/4B's 512): the rotation tensors carry 2**-4, not
         # 2**-4.5, so every rotated ternary tensor - each projection, the LM head and the
         # token table (its rows are restored through the same rotation) - takes the 2**-0.5.
         fold = hadamard_image_scales(cfg.hadamard_block)[1]
         if fold != 1.0:
+            if not (cfg.head_rotated and cfg.emb_rotated):
+                raise NotImplementedError("an odd Hadamard block with a plain LM head or embedding")
             for spec in specs:
                 if spec.kind == KIND_TERNARY:
                     spec.scales = (spec.scales.astype(np.float32)*np.float32(fold)).astype(np.float16)
@@ -283,7 +398,6 @@ def convert(gguf_path, n_channels, out_path, manifest_path=None, tokenizer_path=
         window = chan_stride - (weight_base % chan_stride)
     window   = window - 0x1000 - window_reserve
     kv_rb    = 1 + cfg.head_dim//32
-    kv_bytes = cfg.n_layer*cfg.n_kv_head*2*((cfg.max_ctx + n_channels - 1)//n_channels)*kv_rb*32
     dn_bytes = layout.deltanet_state_bytes_per_channel(cfg, n_channels)
     def _beats(t): # As stored: write_image packs the streamed ternary roles with trit5 (and
                    # the embedding when the int16 table stays: not counted, conservative).
@@ -292,6 +406,10 @@ def convert(gguf_path, n_channels, out_path, manifest_path=None, tokenizer_path=
         return _tensor_beats(SimpleNamespace(rows=t.rows, cols=t.cols, flags=t.flags, kind=kind),
                              n_channels)
     weights  = sum(_beats(t) for t in specs)*32
+    if stream_layout:
+        cfg.max_ctx = stream_layout_ctx(cfg, n_channels, weights + sum(_beats(t) for t in specs if t.kind == KIND_F32)*32,
+                                        window)
+    kv_bytes = cfg.n_layer*cfg.n_kv_head*2*((cfg.max_ctx + n_channels - 1)//n_channels)*kv_rb*32
     emb16_b  = 0
     if emb16:
         erows   = (vocab_pad + 15)//16
@@ -319,7 +437,7 @@ def convert(gguf_path, n_channels, out_path, manifest_path=None, tokenizer_path=
     t0 = time.time()
     manifest = write_image(cfg, specs, n_channels, out_path,
                            tokenizer_sha256=sha, manifest_path=manifest_path, emb16=emb16,
-                           trit5=trit5,
+                           trit5=trit5, title=title,
                            progress=lambda name: print(f"  {name}...", flush=True))
     print(f"  {time.time() - t0:.1f} s")
     print(f"image: {out_path} payload {manifest['payload_bytes_per_channel']/1e6:.1f} MB/channel"
@@ -345,6 +463,8 @@ def convert(gguf_path, n_channels, out_path, manifest_path=None, tokenizer_path=
 def verify(image_path):
     img = BONSReader(image_path)
     h   = img.header
+    if h["title"]:
+        print(h["title"])
     print(f"BONS v{h['version']}: {h['n_tensors']} tensors, {h['n_channels']} channels, "
           f"{h['payload_beats']*32/1e6:.1f} MB/channel")
     bad = 0

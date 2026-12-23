@@ -25,6 +25,7 @@ import numpy as np
 
 from model import layout
 from model.bons import restored_row_exact
+from model.qformats import q2_k_dequant
 
 f32 = np.float32
 
@@ -91,7 +92,7 @@ class HybridRef:
     def _f32(self, role, l):
         e = self._entry(role, l, layout.KIND_F32)
         assert e is not None, (role, l)
-        return np.asarray(self.img.tensor(e["name"])[1], dtype=f32).reshape(-1)
+        return np.asarray(self.img.tensor(e)[1], dtype=f32).reshape(-1)
 
     def _ksegs(self, e):
         if not (e["flags"] & layout.FLAG_KSEG):
@@ -102,10 +103,10 @@ class HybridRef:
 
     def weight(self, e):
         """The dequantized matrix of an entry (its K-segments joined), cached."""
-        if e["name"] not in self.wcache:
+        if e["chan_base_beats"] not in self.wcache:
             ws = []
             for t in self._ksegs(e):
-                scales, codes = self.img.tensor(t["name"])
+                scales, codes = self.img.tensor(t)
                 if t["kind"] == layout.KIND_F32:
                     ws.append(np.asarray(codes, dtype=f32).reshape(t["rows"], t["cols"]))
                     continue
@@ -113,8 +114,8 @@ class HybridRef:
                 off = 1.0 if layout.is_ternary(t["kind"]) else 0.0
                 w = (codes.astype(f32).reshape(t["rows"], -1, g) - f32(off))*scales.astype(f32)[:, :, None]
                 ws.append(w.reshape(t["rows"], t["cols"]))
-            self.wcache[e["name"]] = np.concatenate(ws, axis=1).astype(self.wdtype)
-        return self.wcache[e["name"]]
+            self.wcache[e["chan_base_beats"]] = np.concatenate(ws, axis=1).astype(self.wdtype)
+        return self.wcache[e["chan_base_beats"]]
 
     def matmul(self, e, X):
         """X [T, cols] -> [T, rows] (fp32 products of the cached weights)."""
@@ -137,7 +138,8 @@ class HybridRef:
     def proj(self, role, l, X):
         e = self._entry(role, l)
         cols = sum(t["cols"] for t in self._ksegs(e))
-        return self.matmul(e, self.rotate(X, cols) if self.B else X)
+        plain = role == layout.ROLE_LM_HEAD and self.h["hyb_flags"] & layout.HYB_HEAD_PLAIN
+        return self.matmul(e, self.rotate(X, cols) if self.B and not plain else X)
 
     # Ops -------------------------------------------------------------------------------------------
     def rmsnorm(self, X, w):
@@ -160,18 +162,23 @@ class HybridRef:
         if self._emb is None:
             emb16 = self._entry(layout.ROLE_TOK_EMB16, 0)
             if emb16 is not None:
-                _, mant = self.img.tensor(emb16["name"])
-                _, exps = self.img.tensor(self._entry(layout.ROLE_TOK_EMB16_EXP, 0)["name"])
+                _, mant = self.img.tensor(emb16)
+                _, exps = self.img.tensor(self._entry(layout.ROLE_TOK_EMB16_EXP, 0))
                 self._emb = ("table", mant, np.asarray(exps).reshape(-1))
+            elif self._entry(layout.ROLE_TOK_EMB, 0)["kind"] == layout.KIND_Q2K:
+                self._emb = ("q2k", self.img.tensor(self._entry(layout.ROLE_TOK_EMB, 0))[1])
             else:
-                s, c = self.img.tensor(self._entry(layout.ROLE_TOK_EMB, 0)["name"])
+                s, c = self.img.tensor(self._entry(layout.ROLE_TOK_EMB, 0))
                 wi = self.widths.index(self.n_embd)
                 signs = np.concatenate([np.asarray(self.img.tensor(self._entry(layout.ROLE_HADAMARD,
-                    layout.hadamard_layer(wi, b))["name"])[1])[0].astype(np.int64) - 1
+                    layout.hadamard_layer(wi, b)))[1])[0].astype(np.int64) - 1
                     for b in range(self.n_embd//self.B)])
                 self._emb = ("restore", np.asarray(s), np.asarray(c), signs)
         X = np.empty((len(tokens), self.n_embd), f32)
         for i, t in enumerate(tokens):
+            if self._emb[0] == "q2k":
+                X[i] = q2_k_dequant(np.ascontiguousarray(self._emb[1][t]))
+                continue
             if self._emb[0] == "table":
                 m, e = self._emb[1][t], int(self._emb[2][t])
             else:

@@ -1,6 +1,7 @@
 # AGENTS.md: TriXium
 
-Ternary LLMs on FPGA: PrismML's Bonsai models (Qwen3 1.7B/8B, Bonsai-2 hybrid 2B/4B/27B) decoded
+Ternary LLMs on FPGA: PrismML's Bonsai (Qwen3 1.7B/8B, Bonsai-2 hybrid 2B/4B/27B, Bonsai-2.5 27B) and
+LoyalAI's Loyal 6GB (a hybrid 27B), any model of these architectures with ternary weights, decoded
 entirely on FPGA cards with LiteX (VexiiRiscv firmware, adder-tree matvec engine, vector and
 fixed-function units, LiteDRAM/HBM memory systems); the host only tokenizes.
 

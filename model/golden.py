@@ -56,7 +56,8 @@ def config_from_gguf(reader):
         name = f"bonsai-{md['general.size_label'].lower()}"
     cfg = ModelConfig(
         name           = name,
-        n_layer        = g("block_count"),
+        # The count includes the draft (MTP) blocks, which the converter leaves out.
+        n_layer        = g("block_count") - g("nextn_predict_layers", 0),
         n_embd         = g("embedding_length"),
         n_head         = g("attention.head_count"),
         n_kv_head      = g("attention.head_count_kv"),
@@ -98,6 +99,15 @@ def config_from_gguf(reader):
             cfg.hadamard_signs[int(w)] = tuple(int(s) for s in signs[pos:pos + int(w)])
             pos += int(w)
         assert pos == len(signs), (pos, len(signs))
+        # "explicit": x' = H (s*x); "explicit-post" (the Loyal models): x' = s*(H x).
+        mode = md.get("prism.hadamard.sign_mode", "explicit")
+        assert mode in ("explicit", "explicit-post"), f"unsupported Hadamard sign mode {mode}"
+        cfg.hadamard_post = mode == "explicit-post"
+        folded  = md.get("prism.hadamard.weight_names", [])
+        inverse = md.get("prism.hadamard.inverse_weight_names", [])
+        if folded: # (Without the list: PrismML's convention, everything ternary is rotated.)
+            cfg.emb_rotated  = "token_embd.weight" in inverse
+            cfg.head_rotated = ("token_embd.weight" if cfg.tie_embeddings else "output.weight") in folded
     return cfg
 
 def check_engine_support(cfg):
@@ -160,12 +170,15 @@ def load_gguf_f32(path, lazy=False):
         is_q2_0 = t.type_id == qformats.GGML_Q2_0
         if is_q2_0 and qformats.q2_0_group(raw, int(np.prod(t.shape))) != 128:
             raise NotImplementedError(f"{name}: a group-64 Q2_0 file - use the PQ2_0 (g128) file")
-        if t.type_id in (qformats.GGML_Q2_0, qformats.GGML_PQ2_0, qformats.GGML_PTQ1_0):
+        if t.type_id in (qformats.GGML_Q2_0, qformats.GGML_PQ2_0, qformats.GGML_PTQ1_0,
+                         qformats.GGML_TQ1_0):
             # In place: the generic dequant's float temporaries (codes - 1, times the
             # broadcast scales) double the 8B's 2.5 GB embedding table three times over, and
             # the whole 33 GB model would not fit in memory.
             if t.type_id == qformats.GGML_PTQ1_0:
                 unpack = qformats.ptq1_0_unpack
+            elif t.type_id == qformats.GGML_TQ1_0:
+                unpack = qformats.tq1_0_unpack
             else:
                 unpack = qformats.q2_0_unpack
             scales, codes = unpack(raw)
@@ -262,8 +275,11 @@ def hadamard_matrix(block):
         par >>= 1
     return np.where(bits & 1, -1.0, 1.0).astype(np.float32)/np.sqrt(float(block))
 
-def hadamard_rotate(x, signs, block):
-    """x' = R (s * x) per block over the last axis (the projection-input transform)."""
+def hadamard_rotate(x, signs, block, post=False):
+    """x' = R (s * x) per block over the last axis (the projection-input transform); post:
+    x' = s * (R x)."""
+    if post:
+        return hadamard_restore(x, signs, block)
     R  = hadamard_matrix(block)
     xs = (x*np.asarray(signs, dtype=np.float32)).reshape(*x.shape[:-1], -1, block)
     return (xs @ R.T).reshape(x.shape)
@@ -342,14 +358,15 @@ class FloatModel:
             for b in range(width//B):
                 out[..., b*B:(b + 1)*B] = x[..., b*B:(b + 1)*B] @ self.t[f"had.{width}.{b}"].T
             return out
-        return hadamard_rotate(x, cfg.hadamard_signs[width], B)
+        return hadamard_rotate(x, cfg.hadamard_signs[width], B, post=cfg.hadamard_post)
 
     def _proj(self, x, name, perm_gdn=False):
         return self._rot(x, perm_gdn) @ self.t[name].T
 
     def _embed(self, tokens):
         e = np.asarray(self.t["token_embd.weight"][np.asarray(tokens)], dtype=np.float32)
-        if self.cfg.hadamard_block:
+        if self.cfg.hadamard_block and self.cfg.emb_rotated:
+            assert not self.cfg.hadamard_post # No such file: its restore would be R (s * z).
             B = self.cfg.hadamard_block
             e = hadamard_restore(e, self.cfg.hadamard_signs[e.shape[-1]], B)
             if f"had.{e.shape[-1]}.0" in self.t:
@@ -457,7 +474,7 @@ class FloatModel:
             x    = x + self._proj(silu(gate)*up, p+"ffn_down.weight")
         self.pos += P
         h = rmsnorm(x[-1], self.t["output_norm.weight"], cfg.rms_eps)
-        return self._rot(h) @ self.head_out.T  # (V,)
+        return (self._rot(h) if cfg.head_rotated else h) @ self.head_out.T  # (V,)
 
     def generate(self, tokens, n):
         """Greedy continuation; returns the generated ids."""

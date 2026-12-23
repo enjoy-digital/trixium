@@ -632,7 +632,7 @@ def hybrid27_generate(img, prompt, n_new, exact=False, fast=False, fast_stats=No
     def f32_rows(role, l):
         e = entry(role, l, layout.KIND_F32)
         assert e is not None, (role, l)
-        _, v = img.tensor(e["name"])
+        _, v = img.tensor(e)
         return np.asarray(v, dtype=f32)
 
     wcache = {}
@@ -648,10 +648,10 @@ def hybrid27_generate(img, prompt, n_new, exact=False, fast=False, fast_stats=No
     def matvec_f(e, x):
         segs = ksegs(e)
         if exact:
-            if e["name"] not in wcache:
+            if e["chan_base_beats"] not in wcache:
                 ws = []
                 for t in segs:
-                    scales, codes = img.tensor(t["name"])
+                    scales, codes = img.tensor(t)
                     if t["kind"] == layout.KIND_F32: # The real models' beta/alpha (tinygen: Q8).
                         ws.append(np.asarray(codes, dtype=f32).reshape(t["rows"], t["cols"]))
                         continue
@@ -659,14 +659,14 @@ def hybrid27_generate(img, prompt, n_new, exact=False, fast=False, fast_stats=No
                     off = 1.0 if layout.is_ternary(t["kind"]) else 0.0
                     w = (codes.astype(f32).reshape(t["rows"], -1, g) - f32(off))*scales.astype(f32)[:, :, None]
                     ws.append(w.reshape(t["rows"], t["cols"]))
-                wcache[e["name"]] = np.concatenate(ws, axis=1)
-            return (wcache[e["name"]] @ np.asarray(x, dtype=f32)).astype(f32)
+                wcache[e["chan_base_beats"]] = np.concatenate(ws, axis=1)
+            return (wcache[e["chan_base_beats"]] @ np.asarray(x, dtype=f32)).astype(f32)
         # As infer_matvec_f: one exponent for the whole input; per segment the engine's
         # int32 result (each segment carries the tensor's bias/rshift); the sum, scaled once.
         x8, e8 = _quantize_f_pow2(np.asarray(x, dtype=f32))
         res, c0 = None, 0
         for t in segs:
-            scales, codes = img.tensor(t["name"])
+            scales, codes = img.tensor(t)
             xs = x8[c0:c0 + t["cols"]]
             if layout.is_ternary(t["kind"]):
                 r = bx.matvec_ternary(scales, codes, xs, t["bias"], t["rshift"])
@@ -690,9 +690,12 @@ def hybrid27_generate(img, prompt, n_new, exact=False, fast=False, fast_stats=No
     def total_cols(e):
         return sum(t["cols"] for t in ksegs(e))
 
+    head_plain = bool(h["hyb_flags"] & layout.HYB_HEAD_PLAIN)
+
     def proj(role, l, x):
         e = entry(role, l)
-        return matvec_f(e, rotate(x, total_cols(e)) if B else x)
+        plain = role == layout.ROLE_LM_HEAD and head_plain
+        return matvec_f(e, rotate(x, total_cols(e)) if B and not plain else x)
 
     def rmsnorm(x, w):
         ss = _sumsq64(x)
@@ -734,20 +737,26 @@ def hybrid27_generate(img, prompt, n_new, exact=False, fast=False, fast_stats=No
     emb16  = entry(layout.ROLE_TOK_EMB16, 0)
     emb16x = entry(layout.ROLE_TOK_EMB16_EXP, 0)
     if emb16 is not None:
-        _, mant = img.tensor(emb16["name"])
-        _, exps = img.tensor(emb16x["name"])
+        _, mant = img.tensor(emb16)
+        _, exps = img.tensor(emb16x)
         exps = np.asarray(exps).reshape(-1)
         def embed_row(tok):
             return mant[tok], int(exps[tok])
+    elif entry(layout.ROLE_TOK_EMB, 0)["kind"] == layout.KIND_Q2K:
+        # Plain Q2_K rows, decoded by the firmware (embed_row_q2k): fp32 values, exponent 0.
+        from model.qformats import q2_k_dequant
+        _, emb_raw = img.tensor(entry(layout.ROLE_TOK_EMB, 0))
+        def embed_row(tok):
+            return q2_k_dequant(np.ascontiguousarray(emb_raw[tok])), 0
     else:
         # No int16 table (a 1 GB board): the firmware restores the rotated row in integers
         # (embed_row_restore), the signs from row 0 of the width's rotation tensors.
         from model.bons import restored_row_exact
         assert h["hadamard_block"], "a hybrid image without the int16 embedding table"
-        emb_s, emb_c = img.tensor(entry(layout.ROLE_TOK_EMB, 0)["name"])
+        emb_s, emb_c = img.tensor(entry(layout.ROLE_TOK_EMB, 0))
         wi = list(h["hadamard_widths"]).index(n_embd)
         emb_signs = np.concatenate([np.asarray(img.tensor(entry(layout.ROLE_HADAMARD,
-            layout.hadamard_layer(wi, b))["name"])[1])[0].astype(np.int64) - 1
+            layout.hadamard_layer(wi, b)))[1])[0].astype(np.int64) - 1
             for b in range(n_embd//B)])
         def embed_row(tok):
             return restored_row_exact(np.asarray(emb_s)[tok], np.asarray(emb_c)[tok], emb_signs, B)

@@ -19,7 +19,7 @@ import dataclasses
 import numpy as np
 
 from model.layout import (
-    KIND_TERNARY, KIND_Q8, KIND_F32, FLAG_REPLICATED, GROUP_TERNARY, GROUP_Q8,
+    KIND_TERNARY, KIND_Q8, KIND_F32, KIND_Q2K, FLAG_REPLICATED, GROUP_TERNARY, GROUP_Q8,
     ROLE_TOK_EMB, ROLE_OUT_NORM, ROLE_LM_HEAD,
     ROLE_ATTN_NORM, ROLE_ATTN_Q, ROLE_ATTN_K, ROLE_ATTN_V, ROLE_ATTN_OUT,
     ROLE_ATTN_Q_NORM, ROLE_ATTN_K_NORM,
@@ -28,10 +28,11 @@ from model.layout import (
     ROLE_SSM_ALPHA, ROLE_SSM_CONV, ROLE_SSM_A, ROLE_SSM_DT, ROLE_SSM_NORM,
 )
 from model.layout import KSEG_MAX
+from model.bitexact import GS_MAX_Q8_FULL
 from model.bons import TensorSpec, write_image, split_wide
 from model.convert import _hadamard_specs
 from model.configs import BONSAI_TINY, BONSAI_TINY_HYBRID, BONSAI_TINY_HYBRID_1K, BONSAI2_TINY
-from model.configs import BONSAI2_TINY_512
+from model.configs import BONSAI2_TINY_512, LOYAL_TINY_HYBRID_1K
 from model.configs import CONFIGS, SLICE_OF
 
 # Helpers ------------------------------------------------------------------------------------------
@@ -45,6 +46,26 @@ def _q8(rng, name, role, layer, rows, cols):
     scales = rng.uniform(0.005, 0.02, (rows, cols//GROUP_Q8)).astype(np.float16)
     values = rng.integers(-127, 128, (rows, cols), dtype=np.int8)
     return TensorSpec(name, role, layer, KIND_Q8, rows, cols, scales=scales, values=values)
+
+def _q8_head(rng, rows, cols):
+    """A plain Q8 LM head as qformats.q3_k_to_q8 makes them: products s*q of the Q3_K ranges,
+    the groups holding +128 negated (values down to -128, negative scales)."""
+    s = rng.integers(-32, 32, (rows, cols//GROUP_Q8, 2, 1), dtype=np.int16)
+    v = (s*rng.integers(-4, 4, (rows, cols//GROUP_Q8, 2, GROUP_Q8//2), dtype=np.int16))
+    v = v.reshape(rows, cols//GROUP_Q8, GROUP_Q8)
+    scales = rng.uniform(0.005, 0.02, v.shape[:2]).astype(np.float16)
+    neg    = (v == 128).any(axis=2)
+    v      = np.where(neg[:, :, None], -v, v).astype(np.int8)
+    return TensorSpec("output.weight", ROLE_LM_HEAD, 0, KIND_Q8, rows, cols,
+                      scales=np.where(neg, -scales, scales), values=v.reshape(rows, cols),
+                      gs_max=GS_MAX_Q8_FULL)
+
+def _q2k_embedding(rng, rows, cols):
+    """A plain Q2_K token embedding: random ggml blocks, positive fp16 d and dmin."""
+    b = rng.integers(0, 256, (rows*cols//256, 84), dtype=np.uint8)
+    b[:, 80:] = rng.uniform(0.001, 0.004, (len(b), 2)).astype(np.float16).view(np.uint8)
+    return TensorSpec("token_embd.weight", ROLE_TOK_EMB, 0, KIND_Q2K, rows, cols,
+                      values=b.reshape(rows, -1))
 
 def _norm(rng, name, role, layer, cols):
     """RMSNorm gains around 1.0, replicated in every channel."""
@@ -94,7 +115,10 @@ def make_tiny_hybrid_tensors(cfg, seed=1234):
     widths = sorted({cfg.n_embd, cfg.q_dim, nvh, cfg.ffn_dim})
     cfg.hadamard_signs = {w: tuple(int(x) for x in rng.choice([-1, 1], w)) for w in widths}
     t = []
-    t.append(_ternary(rng, "token_embd.weight", ROLE_TOK_EMB, 0, cfg.vocab, cfg.n_embd))
+    if cfg.emb_rotated:
+        t.append(_ternary(rng, "token_embd.weight", ROLE_TOK_EMB, 0, cfg.vocab, cfg.n_embd))
+    else:
+        t.append(_q2k_embedding(rng, cfg.vocab, cfg.n_embd))
     for l in range(cfg.n_layer):
         p = f"blk.{l}."
         t.append(_norm(rng, p+"attn_norm.weight", ROLE_ATTN_NORM, l, cfg.n_embd))
@@ -124,7 +148,9 @@ def make_tiny_hybrid_tensors(cfg, seed=1234):
         t.append(_ternary(rng, p+"ffn_up.weight",   ROLE_FFN_UP,   l, cfg.ffn_dim, cfg.n_embd))
         t.append(_ternary(rng, p+"ffn_down.weight", ROLE_FFN_DOWN, l, cfg.n_embd,  cfg.ffn_dim))
     t.append(_norm(rng, "output_norm.weight", ROLE_OUT_NORM, 0, cfg.n_embd))
-    if not cfg.tie_embeddings: # Tied (the Bonsai 2 2B/4B): the head is the rotated token_embd.
+    if not cfg.head_rotated:
+        t.append(_q8_head(rng, cfg.vocab, cfg.n_embd))
+    elif not cfg.tie_embeddings: # Tied (the Bonsai 2 2B/4B): the head is the rotated token_embd.
         t.append(_ternary(rng, "output.weight", ROLE_LM_HEAD, 0, cfg.vocab, cfg.n_embd))
     # The rotation tensors, exactly as convert._hadamard_specs builds them.
     t += _hadamard_specs(cfg)
@@ -188,6 +214,7 @@ def main():
     parser.add_argument("--seed",      default=1234, type=int, help="Random seed.")
     parser.add_argument("--hybrid",    action="store_true",    help="bonsai-tiny-hybrid (the 27B's shape).")
     parser.add_argument("--hybrid-1k", action="store_true",    help="bonsai-tiny-hybrid-1k (1024-wide rotation blocks).")
+    parser.add_argument("--loyal",     action="store_true",    help="loyal-tiny-hybrid-1k (the Loyal 27B: signs after the rotation, plain Q8 head, Q2_K embedding).")
     parser.add_argument("--kseg-max",  default=None, type=int, help="Split matvecs wider than this (K-segments).")
     parser.add_argument("--slice",     default=None, choices=list(SLICE_OF), help="A shape-true slice (real widths, few layers).")
     parser.add_argument("--trit5",     action="store_true",    help="Streamed ternary weights 5 trits per byte (KIND_TERNARY5).")
@@ -199,7 +226,7 @@ def main():
         img, man, manifest = generate_slice(args.out, args.slice, args.channels, args.seed,
                                             trit5=args.trit5)
     else:
-        cfg = BONSAI_TINY_HYBRID_1K if args.hybrid_1k else BONSAI_TINY_HYBRID if args.hybrid else BONSAI_TINY
+        cfg = LOYAL_TINY_HYBRID_1K if args.loyal else BONSAI_TINY_HYBRID_1K if args.hybrid_1k else BONSAI_TINY_HYBRID if args.hybrid else BONSAI_TINY
         img, man, manifest = generate(args.out, args.channels, args.seed, cfg=cfg,
                                       kseg_max=args.kseg_max, trit5=args.trit5, vocab=args.vocab,
                                       emb16=not args.no_emb16)

@@ -6,11 +6,12 @@
 
 """`trixium`: the one entry point for the model path.
 
-    trixium models    [--tiny]                                   # PrismML models (or the tiny ones)
+    trixium models    [--tiny]                                   # the models' GGUFs (or the tiny ones)
     trixium convert   models/1.7b/Ternary-Bonsai-1.7B-PQ2_0.gguf  # -> models/bons/bonsai-1p7b-n16.img
     trixium convert   models/8b/Ternary-Bonsai-8B-PQ2_0.gguf      # -> models/bons/bonsai-8b-n16.img
     trixium convert   --board xcu1525 models/27b/Ternary-Bonsai-2-27B-PTQ1_0.gguf  # -> ...-n16-xcu1525.img
     trixium convert   --board ypcb models/1.7b/Ternary-Bonsai-1.7B-PQ2_0.gguf   # -> ...-n8-ypcb.img (5-trit codes)
+    trixium convert   --board fk33-hybrid models/loyal-6gb/loyal-6gb.gguf       # -> loyal-27b-n16-fk33.img
     trixium verify    models/bons/bonsai-1p7b-n16.img
     trixium tokenizer models/1.7b/tokenizer.json                 # -> models/1.7b/tokenizer.bin
     trixium deploy    xcu1525 --board xcu1525 --model 27b       # bitstream + boot + tokens + bench
@@ -60,7 +61,8 @@ BOARDS = {
     "ti375":   dict(memctrl=1, ctrl_size=1 << 30, channels=4,  trit5=True, no_emb16=True),
     # The FK33's 27B build (trixium_fk33.py --hybrid): the 8 GB HBM as one memory, sixteen 492 MB
     # windows above the CPU's; 5-trit codes and no int16 embedding table (the 27B is 6.4 GB so).
-    "fk33-hybrid": dict(memctrl=1, ctrl_size=8 << 30, channels=16, trit5=True, no_emb16=True),
+    "fk33-hybrid": dict(memctrl=1, ctrl_size=8 << 30, channels=16, trit5=True, no_emb16=True,
+                        stream_layout=True),
 }
 BOARD_CHANNELS = {name: b["channels"] for name, b in BOARDS.items()}
 BOARD_TRIT5    = {name: b["trit5"]    for name, b in BOARDS.items()}
@@ -87,14 +89,31 @@ def board_windows(board, channels, memctrl=None):
     return None, None, 0
 
 
+def model_title(gguf_name):
+    """The name a GGUF's image carries (the firmware's `info`, the chat's banner): the file's,
+    without the weight format ("Ternary-Bonsai-2.5-27B", "Loyal 6GB")."""
+    name = re.sub(r"\.gguf$", "", gguf_name, flags=re.I)
+    if name.lower() == "loyal-6gb":
+        return "Loyal 6GB"
+    return re.sub(r"[-_.](P?T?Q\d\w*|B?F16|F32)$", "", name, flags=re.I)
+
+
 def image_stem(gguf_name):
-    """The image name of a GGUF: bonsai-1p7b / -8b / -27b, bonsai2-2b / -4b / -9b (Bonsai 2 small)."""
-    if "27B" in gguf_name:
-        return "bonsai2p5-27b" if "2.5" in gguf_name else "bonsai-27b"
-    m = re.search(r"Bonsai-2-(\d+)B", gguf_name)
-    if m:
-        return f"bonsai2-{m.group(1)}b"
-    return "bonsai-8b" if "8B" in gguf_name else "bonsai-1p7b"
+    """The image name of a GGUF: bonsai-1p7b / -8b / -27b, bonsai2-2b / -4b / -9b (Bonsai 2 small),
+    bonsai2p5-27b, loyal-27b (LoyalAI/loyal-6gb); any other model, its own file name."""
+    if gguf_name.lower().startswith("loyal-6gb"):
+        return "loyal-27b"
+    if "Bonsai" in gguf_name:
+        if "27B" in gguf_name:
+            return "bonsai2p5-27b" if "2.5" in gguf_name else "bonsai-27b"
+        m = re.search(r"Bonsai-2-(\d+)B", gguf_name)
+        if m:
+            return f"bonsai2-{m.group(1)}b"
+        if "8B" in gguf_name:
+            return "bonsai-8b"
+        if "1.7B" in gguf_name:
+            return "bonsai-1p7b"
+    return re.sub(r"[^a-z0-9]+", "-", model_title(gguf_name).lower().replace(".", "p")).strip("-")
 
 
 def cmd_convert(args):
@@ -122,7 +141,9 @@ def cmd_convert(args):
     convert(args.gguf, args.channels, out, manifest, tokenizer, args.layers, args.check,
             emb16=not (args.no_emb16 or BOARDS.get(args.board, {}).get("no_emb16")),
             chan_stride=chan_stride, window=window,
-            window_reserve=window_reserve, trit5=args.trit5)
+            window_reserve=window_reserve, trit5=args.trit5,
+            stream_layout=BOARDS.get(args.board, {}).get("stream_layout", False),
+            title=model_title(os.path.basename(args.gguf)))
     print(f"{out}\n{manifest}")
 
 
@@ -137,6 +158,8 @@ def cmd_tokenizer(args):
     export_tokenizer(args.tokenizer_json, out)
 
 
+# The models `trixium models` downloads, each into models/<name>/: a GGUF repo (PrismML's by its bare
+# name, any other one in full) + the repo of its tokenizer.
 # PrismML Ternary-Bonsai models: GGUF PQ2_0 (ggml type 142: 2-bit codes + one fp16 scale per 128
 # weights, the block earlier releases shipped as "Q2_0"; the *_Q2_0_g64 files do not convert) +
 # the tokenizer/config of the matching "unpacked" repo.
@@ -150,6 +173,11 @@ MODELS = {
     "2b":   ("Ternary-Bonsai-2-2B",   ["Ternary-Bonsai-2-2B-PTQ1_0.gguf"],   "Qwen/Qwen3.5-2B"),
     "4b":   ("Ternary-Bonsai-2-4B",   ["Ternary-Bonsai-2-4B-PTQ1_0.gguf"],   "Qwen/Qwen3.5-4B"),
     "9b":   ("Ternary-Bonsai-2-9B",   ["Ternary-Bonsai-2-9B-PTQ1_0.gguf"],   "Qwen/Qwen3.5-9B"),
+    # The 27Bs' token table is Qwen3.5's, the same for every size.
+    "27b":     ("Ternary-Bonsai-2-27B", ["Ternary-Bonsai-2-27B-PTQ1_0.gguf"], "Qwen/Qwen3.5-2B"),
+    "27b-2.5": ("prism-ml/Ternary-Bonsai-2.5-27B-GGUF", ["Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"], "Qwen/Qwen3.5-2B"),
+    # LoyalAI's ternary Qwen3.8 27B (the FK33's --hybrid build); its token table is Qwen3.5's.
+    "loyal-6gb": ("LoyalAI/loyal-6gb", ["loyal-6gb.gguf"],                   "Qwen/Qwen3.5-2B"),
 }
 DEFAULT_MODELS = ["1.7b", "8b"]
 MODELS_FREE_GB = 8 # Disk guard.
@@ -178,6 +206,9 @@ def cmd_models(args):
         img, _, _ = tinygen.generate(out, 8, cfg=tinygen.BONSAI_TINY_HYBRID_1K, kseg_max=1024,
                                      trit5=True, emb16=False)
         print(img)
+        img, _, _ = tinygen.generate(out, 8, cfg=tinygen.LOYAL_TINY_HYBRID_1K, kseg_max=1024,
+                                     trit5=True, emb16=False)
+        print(img)
         return
     import shutil
     from huggingface_hub import hf_hub_download
@@ -191,7 +222,7 @@ def cmd_models(args):
         repo, ggufs, tokenizer_repo = MODELS[name]
         local_dir = os.path.join(out, name)
         for filename in ggufs:
-            print(hf_hub_download(f"prism-ml/{repo}-gguf", filename, local_dir=local_dir))
+            print(hf_hub_download(repo if "/" in repo else f"prism-ml/{repo}-gguf", filename, local_dir=local_dir))
         for filename in ["config.json", "tokenizer.json", "tokenizer_config.json"]:
             print(hf_hub_download(tokenizer_repo or f"prism-ml/{repo}-unpacked", filename, local_dir=local_dir))
 

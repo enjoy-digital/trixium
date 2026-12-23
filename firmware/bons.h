@@ -32,6 +32,7 @@
 #define KIND_F32     3
 #define KIND_NORM16  4 // int16 rows, the tensor's exponent in bias (layout.norm16_exp), for the vector unit.
 #define KIND_TERNARY5 5 // KIND_TERNARY's codes 5 trits per byte (26 bytes per group, rows beat-padded).
+#define KIND_Q2K      6 // Raw ggml Q2_K rows (84 bytes per 256 weights): a plain token embedding, CPU-decoded.
 
 #define FLAG_REPLICATED 0x01
 #define FLAG_KSEG       0x02 // One K-segment of a wide matvec (layout.FLAG_KSEG): siblings
@@ -53,6 +54,8 @@ enum {
 };
 
 #define HYB_EMB16_RESTORED 0x01 // hyb_flags: the emb16 rows are in the plain basis.
+#define HYB_ROT_POST       0x02 // hyb_flags: x' = s*(H x), the signs after the transform (the Loyal models).
+#define HYB_HEAD_PLAIN     0x04 // hyb_flags: the LM head is in the plain basis (its input is not rotated).
 
 /* Header */
 /*--------*/
@@ -91,11 +94,14 @@ struct __attribute__((packed)) bons_header {
     uint8_t  hyb_flags;
     uint32_t hadamard_widths[4];  // ROLE_HADAMARD tensors by layer index.
     uint8_t  reserved160;         // Reserved byte, always 0.
+    uint8_t  pad161[3];
+    char     title[40];           // The model's name, NUL padded (empty on older images).
 };
 
 _Static_assert(__builtin_offsetof(struct bons_header, layer_types) == 112, "BONS v3 fields at 112");
 _Static_assert(__builtin_offsetof(struct bons_header, hadamard_widths) == 144, "BONS v3 widths at 144");
 _Static_assert(__builtin_offsetof(struct bons_header, reserved160) == 160, "BONS v3 reserved byte at 160");
+_Static_assert(__builtin_offsetof(struct bons_header, title) == 164, "BONS v3 title at 164");
 
 // ROLE_HADAMARD block tensors: entry layer = width index (header list) * 256 + block.
 #define HADAMARD_LAYER(wi, b) ((int)((wi)*256 + (b)))

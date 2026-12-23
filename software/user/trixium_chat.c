@@ -77,8 +77,9 @@ static const char *ui(const char *seq) { return g_color ? seq : ""; }
 
 static int  g_devnum;
 static const char *g_tty_name = "";
-static char g_model[48] = "Bonsai"; /* From the firmware's `info` (layers x embd). */
-static char g_short[16] = "bonsai";
+static char g_model[48] = "Ternary LLM"; /* From the firmware's `info` (the image's name). */
+static char g_short[16] = "model";
+static int  g_ctx       = 2048;          /* The image's attention window (`info`). */
 static int  g_layers;
 
 /* -r: 0 = raw completion, the text goes to the model as typed. */
@@ -651,7 +652,8 @@ static int self_test(const char *tests_path)
 /* Header */
 /*--------*/
 
-/* The model's name from `info` ("BONS vN: L layers, embd E, ..."): the Bonsai family's shapes. */
+/* The model's name and window from `info`: the image header's (`model "Loyal 6GB", ctx 1024`), or
+ * for an image converted without a name, the shapes of the models of that time. */
 static void model_name(const char *info)
 {
     const char *p = strstr(info, "BONS v");
@@ -659,6 +661,27 @@ static void model_name(const char *info)
     if (!p || sscanf(p, "BONS v%u: %u layers, embd %u", &v, &layers, &embd) != 3)
         return;
     g_layers = (int)layers;
+    const char *t = strstr(info, "model \"");
+    char title[48] = "";
+    if (t) {
+        const char *end = strchr(t + 7, '"');
+        size_t n = end ? (size_t)(end - t - 7) : 0;
+        if (n > 0 && n < sizeof(title)) { memcpy(title, t + 7, n); title[n] = 0; }
+        int ctx;
+        if (end && sscanf(end, "\", ctx %d", &ctx) == 1 && ctx > 0) g_ctx = ctx;
+    }
+    if (title[0]) {
+        /* The replies' label: the size ("27B") when the name ends with one, else its first word. */
+        const char *last = title;
+        for (const char *c = title; *c; c++) if (*c == ' ' || *c == '-') last = c + 1;
+        size_t n = strlen(last);
+        int size = n >= 2 && isdigit((unsigned char)last[0]) && last[n - 1] == 'B' &&
+                   isdigit((unsigned char)last[n - 2]);
+        snprintf(g_model, sizeof(g_model), "%s", title);
+        snprintf(g_short, sizeof(g_short), "%.*s", size ? 15 : (int)strcspn(title, " -"),
+                 size ? last : title);
+        return;
+    }
     const char *name = NULL, *s = NULL;
     if (layers == 28 && embd == 2048) { name = "Ternary-Bonsai 1.7B"; s = "1.7B"; }
     if (layers == 36 && embd == 4096) { name = "Ternary-Bonsai 8B";   s = "8B";   }
@@ -667,8 +690,7 @@ static void model_name(const char *info)
         snprintf(g_model, sizeof(g_model), "%s", name);
         snprintf(g_short, sizeof(g_short), "%s", s);
     } else {
-        snprintf(g_model, sizeof(g_model), "Bonsai %ux%u", layers, embd);
-        snprintf(g_short, sizeof(g_short), "bonsai");
+        snprintf(g_model, sizeof(g_model), "Ternary LLM %ux%u", layers, embd);
     }
 }
 
@@ -745,8 +767,8 @@ static void header(int devnum, int ntok, const char *sampling)
     putchar('\n');
     box_rule(W, "╭", "TriXium chat", "╮");
     box_line(W, "%s%s%s  ·  %s", UI_BOLD, g_model, UI_RESET, card);
-    box_line(W, "%s%d layers · 2048-token window · %s · replies up to %d tokens%s", UI_DIM,
-             g_layers, sampling ? "sampled" : "greedy", ntok, UI_RESET);
+    box_line(W, "%s%d layers · %d-token window · %s · replies up to %d tokens%s", UI_DIM,
+             g_layers, g_ctx, sampling ? "sampled" : "greedy", ntok, UI_RESET);
     box_line(W, "%sthe model runs on the card, this host only tokenizes%s%s", UI_DIM,
              g_chat ? " · thinking off" : " · raw completion", UI_RESET);
     box_rule(W, "╰", NULL, "╯");
@@ -757,11 +779,11 @@ static void header(int devnum, int ntok, const char *sampling)
 static void reply_stats(int ng, double dt, double first, double rate, int ctx, int cut)
 {
     char bar[64] = "";
-    int cells = 8, fill = (ctx*cells + 2047)/2048;
+    int cells = 8, fill = (ctx*cells + g_ctx - 1)/g_ctx;
     if (fill > cells) fill = cells;
     for (int i = 0; i < cells; i++) strcat(bar, i < fill ? "█" : "░");
     (void)dt;
-    /* Fits the 72-column box; past the 2048-token window the card keeps the first turn and a ring. */
+    /* Fits the 72-column box; past the window the card keeps the first turn and a ring. */
     printf("\n%s  %d tokens%s · first %.2f s · %s%.1f tok/s%s%s · context %d %s%s%s\n\n",
            UI_DIM, ng, cut ? ", capped" : "", first, UI_TEAL, rate, UI_RESET, UI_DIM, ctx,
            UI_TEAL, bar, UI_RESET);
@@ -792,7 +814,7 @@ static void usage(FILE *f)
            "\n"
            "generation:\n"
            "-n tokens      Reply cap (default = 256; a reply ends at <|im_end|> anyway, the cap\n"
-           "               is for runaways; past its 2048-token window the card keeps the first turn\n"
+           "               is for runaways; past the model's window the card keeps the first turn\n"
            "               and a ring of the latest positions).\n"
            "-r             Raw completion: no chat template, the text continues as typed.\n"
            "-S T,P,R       Sampling: temperature (0 = greedy), top-p, repetition penalty,\n"

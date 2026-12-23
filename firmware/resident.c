@@ -125,6 +125,11 @@ void resident_keep_rsf(const void *dst) { resident_state()->keep_dst = dst; }
 
 // Half-block descriptor flags (units 3/5) of the resident model.
 static inline uint32_t had_flags(const struct resident_state *R) { return R->half ? BNS_SEQ_HAD_HALF : 0; }
+// The projections' transform: x' = H (s*x), or s*(H x) (HYB_ROT_POST: the unit's inverse mode).
+static inline uint32_t rot_flags(const struct resident_state *R)
+{
+    return had_flags(R) | (R->rot_post ? 1u : 0u);
+}
 static inline uint32_t req_flags(const struct resident_state *R) { return R->half ? BNS_SEQ_REQ_HALF : 0; }
 
 // Restore ABI 1.1: the unit sums two K-segment partials (bns_seq_desc_restore_sum).
@@ -770,6 +775,7 @@ int resident_init(void)
     int B = H->hadamard_block;
     // Half blocks (the Bonsai 2 2B/4B's 512 on the 1,024 unit): Hadamard ABI >= 1.1 and the
     // 512-block requantize (activation_quantize >= 1.2).
+    R->rot_post = (H->hyb_flags & HYB_ROT_POST) != 0;
     R->half = 2*B == (int)TRIXIUM_HADAMARD_BLOCK &&
               (trixium_seq_hadamard_abi_read() & 0xffff) >= 1 &&
               (trixium_seq_activation_quantize_abi_read() & 0xffff) >= 2;
@@ -781,6 +787,8 @@ int resident_init(void)
     // the Sylvester matrix is all +1, so its codes are sign+1: 2 for +1, 0 for negate. Read
     // that row (channel 0's first row of every block tensor) once, keep the packed sign
     // bits resident, and the integer FWHT of unit 3 reproduces the dense rotation exactly.
+    // HYB_ROT_POST: the tensors are diag(sign)*H, the signs their column 0 (row i's first code):
+    // each channel's rows of a block in one fetch.
     uint32_t off = RS_SIGN;
     for (int wi = 0; wi < 4; wi++) {
         uint32_t width = H->hadamard_widths[wi];
@@ -799,6 +807,21 @@ int resident_init(void)
             }
             uint32_t rb = bons_row_beats(e->cols, e->kind, e->group);
             uint32_t sb = bons_scale_beats(e->cols, e->group);
+            if (R->rot_post) {
+                uint32_t rpc = e->rows/R->n_ch, w = 0;
+                volatile uint32_t *signs = (volatile uint32_t *)(SCRATCHPAD_BASE + off);
+                for (uint32_t i = 0; i < (uint32_t)B; i++) {
+                    if (i % rpc == 0)
+                        engine_fetch((uint8_t)(i/rpc), TRIXIUM_CHAN_WEIGHT_BASE + e->chan_base_beats*32,
+                                     rpc*rb, RS_Y);
+                    uint32_t code = *(const volatile uint32_t *)(SCRATCHPAD_BASE + RS_Y +
+                                                                 (i % rpc*rb + sb)*32) & 3u;
+                    w |= (uint32_t)(code == 0) << (i & 31);
+                    if ((i & 31) == 31) { signs[i/32] = w; w = 0; }
+                }
+                off += (uint32_t)B/8;
+                continue;
+            }
             engine_fetch(0, TRIXIUM_CHAN_WEIGHT_BASE + e->chan_base_beats*32, rb, RS_Y);
             const volatile uint32_t *codes = (const volatile uint32_t *)(SCRATCHPAD_BASE + RS_Y + sb*32);
             volatile uint32_t *signs = (volatile uint32_t *)(SCRATCHPAD_BASE + off);
@@ -864,7 +887,7 @@ int resident_prepare(const float *src, uint32_t width, int rotate)
         // with the wrong block boundaries and reads past the vector.
         uint32_t blocks = width/B;
         bns_seq_desc_quantize(&d, RS_F, RS_Q8B, RS_EXP, B, blocks);          desc_words(n++, &d);
-        bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, had_flags(R)); desc_words(n++, &d);
+        bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, rot_flags(R)); desc_words(n++, &d);
         bns_seq_desc_requantize(&d, RS_F, RS_XW, RS_EXP, RS_MAX, RS_E8, blocks | req_flags(R)); desc_words(n++, &d);
     } else {
         bns_seq_desc_quantize(&d, RS_F, RS_XW, RS_E8, width, 1);              desc_words(n++, &d);
@@ -1103,7 +1126,7 @@ int resident_prepare_matvec(const float *src, uint32_t width, int rotate, const 
     } else if (rotate) {
         uint32_t blocks = width/B;
         bns_seq_desc_quantize(&d, RS_F, RS_Q8B, RS_EXP, B, blocks);          desc_words(n++, &d);
-        bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, had_flags(R)); desc_words(n++, &d);
+        bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, rot_flags(R)); desc_words(n++, &d);
         bns_seq_desc_requantize(&d, RS_F, RS_XW, RS_EXP, RS_MAX, RS_E8, blocks | req_flags(R)); desc_words(n++, &d);
     } else {
         bns_seq_desc_quantize(&d, RS_F, RS_XW, RS_E8, width, 1);              desc_words(n++, &d);
@@ -1328,7 +1351,7 @@ static void rl_prepare_to(const float *src, uint32_t width, int rotate, uint32_t
             RLS->n += 3;
         } else {
             bns_seq_desc_quantize(&d, RS_F, RS_Q8B, RS_EXP, B, blocks);          desc_words(RLS->n++, &d);
-            bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, had_flags(R)); desc_words(RLS->n++, &d);
+            bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, rot_flags(R)); desc_words(RLS->n++, &d);
             bns_seq_desc_requantize(&d, RS_F, xw, RS_EXP, RS_MAX, e8, blocks | req_flags(R)); desc_words(RLS->n++, &d);
         }
         rl_rsf_lost();                    // the Hadamard wrote RS_F
@@ -1369,7 +1392,7 @@ void rl_prepare_sp(uint32_t src_sp, uint32_t width, int rotate, uint32_t xw, uin
         if (wi < 0 || width/B > 32) { RLS->bad = 1; return; }
         uint32_t blocks = width/B;
         bns_seq_desc_quantize(&d, src_sp, RS_Q8B, RS_EXP, B, blocks);          desc_words(RLS->n++, &d);
-        bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, had_flags(R)); desc_words(RLS->n++, &d);
+        bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, rot_flags(R)); desc_words(RLS->n++, &d);
         bns_seq_desc_requantize(&d, RS_F, xw, RS_EXP, RS_MAX, e8, blocks | req_flags(R)); desc_words(RLS->n++, &d);
     } else {
         bns_seq_desc_quantize(&d, src_sp, xw, e8, width, 1);                    desc_words(RLS->n++, &d);
@@ -1896,7 +1919,7 @@ int resident_ffn_act_post(const struct bons_entry *gate, const struct bons_entry
         } else {
             uint32_t blocks = width/B;
             bns_seq_desc_quantize(&d, RS_F, RS_Q8B, RS_EXP, B, blocks);          desc_words(n++, &d);
-            bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, had_flags(R)); desc_words(n++, &d);
+            bns_seq_desc_hadamard(&d, RS_Q8B, R->sign_base[wi], RS_F, RS_MAX, blocks, rot_flags(R)); desc_words(n++, &d);
             bns_seq_desc_requantize(&d, RS_F, RS_XW, RS_EXP, RS_MAX, RS_E8, blocks | req_flags(R)); desc_words(n++, &d);
         }
     }

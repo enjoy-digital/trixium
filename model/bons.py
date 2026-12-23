@@ -23,7 +23,7 @@ import numpy as np
 from model import layout
 from model.layout import (
     BEAT_BYTES, BONS_NAME_BYTES,
-    KIND_TERNARY, KIND_TERNARY5, KIND_Q8, KIND_F16, KIND_F32, KIND_NORM16, KIND_NAMES, ROLE_NAMES,
+    KIND_TERNARY, KIND_TERNARY5, KIND_Q8, KIND_F16, KIND_F32, KIND_NORM16, KIND_Q2K, KIND_NAMES, ROLE_NAMES,
     FLAG_REPLICATED, ceil_div, scale_beats, code_beats, row_beats, shard_rows,
 )
 from model import bitexact as bx
@@ -37,9 +37,10 @@ class TensorSpec:
     - KIND_TERNARY: scales (rows, cols//128) float16, codes (rows, cols) uint8 in {0,1,2}.
     - KIND_Q8:      scales (rows, cols//32)  float16, values (rows, cols) int8.
     - KIND_F16/F32: values (rows, cols).
+    - KIND_Q2K:     values (rows, 84*cols//256) uint8, the raw ggml blocks.
     """
     def __init__(self, name, role, layer, kind, rows, cols, scales=None, values=None, flags=0,
-                 loader=None, bias=None, kseg=0, fixed_point=None):
+                 loader=None, bias=None, kseg=0, fixed_point=None, gs_max=None):
         self.name   = name
         self.role   = role
         self.layer  = layer
@@ -59,7 +60,8 @@ class TensorSpec:
             assert scales.shape == (rows, cols//group), (name, scales.shape)
             # Per-tensor accumulator scale bias / result shift (bitexact contract).
             _, e16      = bx.fp16_decompose(np.asarray(scales, dtype=np.float16))
-            gs_max      = bx.GS_MAX if kind == KIND_TERNARY else bx.GS_MAX_Q8
+            if gs_max is None:
+                gs_max  = bx.GS_MAX if kind == KIND_TERNARY else bx.GS_MAX_Q8
             self.bias   = bx.choose_scale_bias(e16)
             self.rshift = bx.choose_result_shift(scales, self.bias, gs_max=gs_max)
             if fixed_point is not None: # A K-segment: the whole tensor's contract.
@@ -69,7 +71,7 @@ class TensorSpec:
             self.bias   = (bias & 0xFF) if bias is not None else 0
             self.rshift = 0
         if values is not None:
-            assert values.shape == (rows, cols), (name, values.shape)
+            assert values.shape == (rows, 84*(cols//256) if kind == KIND_Q2K else cols), (name, values.shape)
         else:
             assert loader is not None, name
 
@@ -160,6 +162,8 @@ def encode_rows(spec, row0, nrows, values=None):
     elif spec.kind == KIND_F32:
         vbytes = np.ascontiguousarray(v.astype(np.float32)).view(np.uint8).reshape(nrows, -1)
         out[:, sb*BEAT_BYTES:sb*BEAT_BYTES + vbytes.shape[1]] = vbytes
+    elif spec.kind == KIND_Q2K:
+        out[:, :v.shape[1]] = v
     elif spec.kind == KIND_NORM16:
         vbytes = np.ascontiguousarray(v.astype("<i2")).view(np.uint8).reshape(nrows, -1)
         out[:, sb*BEAT_BYTES:sb*BEAT_BYTES + vbytes.shape[1]] = vbytes
@@ -193,6 +197,8 @@ def decode_rows(spec_entry, payload):
         values = body[:, :2*cols].copy().view(np.float16)
     elif kind == KIND_F32:
         values = body[:, :4*cols].copy().view(np.float32)
+    elif kind == KIND_Q2K:
+        values = body[:, :84*(cols//256)].copy()
     elif kind == KIND_NORM16:
         values = body[:, :2*cols].copy().view(np.int16)
     else:
@@ -340,7 +346,7 @@ def _emb16_specs(emb, block=8192, restore=None):
                        erows, 16, loader=load_etab, flags=FLAG_REPLICATED)]
 
 def write_image(cfg, tensors, n_channels, path, tokenizer_sha256=b"", manifest_path=None,
-                emb16=True, progress=None, trit5=False):
+                emb16=True, progress=None, trit5=False, title=""):
     """Write a BONS image + JSON manifest. Returns the manifest dict.
 
     Streams: the metadata pass sizes every tensor from rows/cols/kind (the scales are
@@ -351,7 +357,8 @@ def write_image(cfg, tensors, n_channels, path, tokenizer_sha256=b"", manifest_p
     ternary row itself then: ~2.6% slower per token, 4.5 s instead of 10 to upload).
     trit5: the streamed ternary roles (layout.TRIT5_ROLES) stored 5 trits per byte
     (KIND_TERNARY5, for engines built with_trit5); the token embedding too when the int16 table
-    is in the image (the CPU then never decodes its rows; a tied LM head streams it)."""
+    is in the image (the CPU then never decodes its rows; a tied LM head streams it).
+    title: the model's name, in the header (the firmware's `info`, the chat's banner)."""
     tensors = list(tensors)
 
     # Rope tables baked into the image: one NORM16 row per position, [c14 | s14] Q14
@@ -382,7 +389,7 @@ def write_image(cfg, tensors, n_channels, path, tokenizer_sha256=b"", manifest_p
     emb = [t for t in tensors if t.role == layout.ROLE_TOK_EMB and t.kind == KIND_TERNARY]
     if emb16 and emb and not any(t.role == layout.ROLE_TOK_EMB16 for t in tensors):
         restore = None
-        if getattr(cfg, "hadamard_block", 0):
+        if getattr(cfg, "hadamard_block", 0) and cfg.emb_rotated:
             # The rotated table is restored offline: the firmware never sees the rotation.
             restore = (cfg.hadamard_signs[emb[0].cols], cfg.hadamard_block)
         tensors.extend(_emb16_specs(emb[0], restore=restore))
@@ -438,13 +445,14 @@ def write_image(cfg, tensors, n_channels, path, tokenizer_sha256=b"", manifest_p
         table     = b"".join(entries)
         table_crc = layout.crc32(table)
         header    = layout.pack_header(cfg, n_channels, len(tensors), payload_beats,
-                                       table_crc, tokenizer_sha256)
+                                       table_crc, tokenizer_sha256, title)
         f.seek(0)
         f.write(header)
         f.write(table.ljust(table_padded_n, b"\x00"))
 
     manifest = {
         "model"                     : cfg.name,
+        "title"                     : title,
         "config"                    : cfg.__dict__,
         "n_channels"                : n_channels,
         "payload_beats"             : payload_beats,
@@ -511,12 +519,14 @@ class BONSReader:
         return self.by_name[name]
 
     def tensor(self, name):
-        """Reassemble a full tensor from its shards -> (scales, values) numpy arrays."""
-        e = self._lookup(name)
+        """Reassemble a full tensor from its shards -> (scales, values) numpy arrays. `name`: a
+        name, or a table entry, the only way to tell the tensors whose names collide once
+        truncated to 24 bytes (the K-segments `blk.10.ffn_down.weight.k0`/`.k1` from layer 10)."""
+        e = name if isinstance(name, dict) else self._lookup(name)
         h = self.header
         if e["flags"] & FLAG_REPLICATED:
-            return decode_rows(e, self.tensor_channel_bytes(name, 0))
-        parts = [decode_rows(e, self.tensor_channel_bytes(name, c))
+            return decode_rows(e, self.entry_channel_bytes(e, 0))
+        parts = [decode_rows(e, self.entry_channel_bytes(e, c))
                  for c in range(h["n_channels"])]
         scales = None
         if parts[0][0] is not None:

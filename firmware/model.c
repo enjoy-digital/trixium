@@ -14,6 +14,7 @@
 #include <generated/soc.h>
 
 #include "model.h"
+#include "infer.h"
 #include "engine.h"
 
 /* Header / Table */
@@ -176,6 +177,9 @@ void model_info(void)
            (unsigned long)h->n_head, (unsigned long)h->n_kv_head, (unsigned long)h->ffn_dim,
            (unsigned long)h->vocab, (unsigned long)h->n_tensors, (unsigned long)h->n_channels,
            (unsigned long)h->payload_beats);
+    // The attention window: what the KV allocation got (the image's max_ctx before hdrload).
+    int ctx = infer_context_capacity();
+    printf("model \"%.39s\", ctx %d\n", h->title, ctx > 0 ? ctx : (int)h->max_ctx); // trixium_chat's banner.
     printf("tokenizer sha256 ");                     // The converter's --tokenizer file;
     for (int i = 0; i < 32; i++)                     // trixium_chat compares it with its own.
         printf("%02x", h->tokenizer_sha256[i]);

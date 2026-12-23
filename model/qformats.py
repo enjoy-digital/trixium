@@ -21,13 +21,19 @@ Semantics taken from the PrismML llama.cpp fork (ggml-quants.c, prism branch):
   + the fp16 scale = 28 bytes per 128 weights (1.75 bpw). Decoded into the same 0..2 codes.
 
 - Q8_0 (mainline): block of 32 weights = 2B fp16 scale `d` + 32 int8 quants. w = q * d.
+
+- TQ1_0, Q2_K, Q3_K (mainline, blocks of 256): the Loyal models' ternary weights, token
+  embedding and LM head. See their sections below.
 """
 
 import numpy as np
 
 # GGML Type Ids ------------------------------------------------------------------------------------
 
+GGML_Q2_K   = 10
+GGML_Q3_K   = 11
 GGML_BF16   = 30
+GGML_TQ1_0  = 34
 GGML_Q1_0   = 41  # PrismML fork (1-bit builds).
 GGML_Q2_0   = 42  # PrismML fork: the g128 block in older files, upstream's g64 in newer ones.
 GGML_PQ2_0  = 142 # PrismML fork: the g128 2-bit block, its current name.
@@ -176,6 +182,112 @@ def ptq1_0_dequant(raw):
     scales, codes = ptq1_0_unpack(raw)
     return ((codes.astype(np.float32) - 1.0)*scales.astype(np.float32)[:, None]).reshape(-1)
 
+# TQ1_0 (g256, dense trits) ------------------------------------------------------------------------
+
+QK_K        = 256
+BLOCK_TQ1_0 = 48 + 4 + 2 # 54 bytes: qs[48] (5 trits each), qh[4] (4 trits each), fp16 scale.
+
+def _tq1_0_layout():
+    """(byte, trit) of each of a block's 256 elements, following dequantize_row_tq1_0."""
+    r    = np.arange(QK_K)
+    s, t = r - 160, r - 240
+    byte = np.where(r < 160, r % 32,  np.where(r < 240, 32 + s % 16, 48 + t % 4))
+    trit = np.where(r < 160, r // 32, np.where(r < 240, s // 16,     t // 4))
+    return byte, trit
+
+_TQ1_BYTE, _TQ1_TRIT = _tq1_0_layout()
+
+def tq1_0_scales(raw):
+    """Raw TQ1_0 bytes -> scales float16 (2*nb,): the engine's groups are 128 wide, so each
+    256-block's scale appears twice."""
+    raw = _as_u8(raw)
+    assert raw.size % BLOCK_TQ1_0 == 0, f"TQ1_0 payload not a multiple of {BLOCK_TQ1_0} bytes"
+    return np.repeat(raw.reshape(-1, BLOCK_TQ1_0)[:, 52:54].copy().view(np.float16).reshape(-1), 2)
+
+def tq1_0_unpack(raw):
+    """Raw TQ1_0 bytes -> (scales float16 (2*nb,), codes uint8 (2*nb, 128) with values 0..2)."""
+    raw    = _as_u8(raw)
+    scales = tq1_0_scales(raw)
+    blocks = raw.reshape(-1, BLOCK_TQ1_0)
+    codes  = np.empty((blocks.shape[0], QK_K), dtype=np.uint8)
+    for n in range(5):
+        sel = np.nonzero(_TQ1_TRIT == n)[0]
+        q   = (blocks[:, _TQ1_BYTE[sel]].astype(np.uint16)*_POW3[n]) & 0xFF
+        codes[:, sel] = ((q*3) >> 8).astype(np.uint8)
+    return scales, codes.reshape(-1, 128)
+
+def tq1_0_dequant(raw):
+    scales, codes = tq1_0_unpack(raw)
+    return ((codes.astype(np.float32) - 1.0)*scales.astype(np.float32)[:, None]).reshape(-1)
+
+# Q2_K (g256) --------------------------------------------------------------------------------------
+# scales[16] (low nibble: scale, high nibble: min, per 16 weights), qs[64] (2 bits, element i in
+# byte (i//128)*32 + i%32 at bit 2*((i%128)//32)), fp16 d, fp16 dmin.
+# w = d*scale*q - dmin*min: both products are exact in fp32, the subtraction rounds once.
+
+BLOCK_Q2_K = 16 + 64 + 2 + 2 # 84 bytes.
+
+_QK_BYTE  = (np.arange(QK_K)//128)*32 + np.arange(QK_K) % 32
+_QK_SHIFT = (2*((np.arange(QK_K) % 128)//32)).astype(np.uint8)
+
+def q2_k_dequant(raw):
+    raw = _as_u8(raw)
+    assert raw.size % BLOCK_Q2_K == 0, f"Q2_K payload not a multiple of {BLOCK_Q2_K} bytes"
+    b    = raw.reshape(-1, BLOCK_Q2_K)
+    d    = b[:, 80:82].copy().view(np.float16).astype(np.float32)
+    dmin = b[:, 82:84].copy().view(np.float16).astype(np.float32)
+    q    = ((b[:, 16:80][:, _QK_BYTE] >> _QK_SHIFT) & 3).astype(np.float32).reshape(-1, 16, 16)
+    sc   = d*(b[:, :16] & 15).astype(np.float32)
+    mn   = dmin*(b[:, :16] >> 4).astype(np.float32)
+    return (sc[:, :, None]*q - mn[:, :, None]).reshape(-1)
+
+# Q3_K (g256) --------------------------------------------------------------------------------------
+# hmask[32] (the third bit: element i in bit i//32 of byte i%32, set = no -4), qs[64] (as Q2_K),
+# scales[12] (sixteen 6-bit scales, offset 32), fp16 d. w = d*s*q, s in -32..31, q in -4..3.
+
+BLOCK_Q3_K = 32 + 64 + 12 + 2 # 110 bytes.
+
+def q3_k_unpack(raw):
+    """Raw Q3_K bytes -> (d float16 (nb,), s*q int16 (nb, 256)): w = d*(s*q), exactly."""
+    raw = _as_u8(raw)
+    assert raw.size % BLOCK_Q3_K == 0, f"Q3_K payload not a multiple of {BLOCK_Q3_K} bytes"
+    b  = raw.reshape(-1, BLOCK_Q3_K)
+    i  = np.arange(QK_K)
+    hi = (b[:, :32][:, i % 32] >> (i//32).astype(np.uint8)) & 1
+    q  = ((b[:, 32:96][:, _QK_BYTE] >> _QK_SHIFT) & 3).astype(np.int16) - 4*(1 - hi.astype(np.int16))
+    sb = b[:, 96:108]
+    j  = np.arange(16)
+    lo = np.where(j < 8, sb[:, j % 8] & 15, sb[:, j % 8] >> 4)
+    up = (sb[:, 8 + j % 4] >> (2*(j//4)).astype(np.uint8)) & 3
+    s  = (lo | (up << 4)).astype(np.int16) - 32
+    d  = b[:, 108:110].copy().view(np.float16).reshape(-1)
+    return d, (q.reshape(-1, 16, 16)*s[:, :, None]).reshape(-1, QK_K)
+
+def q3_k_dequant(raw):
+    d, v = q3_k_unpack(raw)
+    return (v.astype(np.float32)*d.astype(np.float32)[:, None]).reshape(-1)
+
+def q3_k_to_q8(raw, blocks=1 << 16):
+    """Raw Q3_K bytes -> Q8 rows without loss: (scales float16 (8*nb,), values int8 (8*nb, 32)).
+    s*q spans -124..128; a group of 32 holding +128 is stored negated, scale -d (-128 is a
+    legal engine weight). A group with both +128 and -128 cannot be (s = -32 only gives +128)."""
+    raw    = _as_u8(raw)
+    nb     = raw.size//BLOCK_Q3_K
+    scales = np.empty(8*nb, dtype=np.float16)
+    values = np.empty((8*nb, 32), dtype=np.int8)
+    for b0 in range(0, nb, blocks): # Bounded temporaries (the head: 1.27 G weights).
+        d, v = q3_k_unpack(raw[b0*BLOCK_Q3_K:(b0 + blocks)*BLOCK_Q3_K])
+        v    = v.reshape(-1, 32)
+        neg  = (v == 128).any(axis=1)
+        v    = np.where(neg[:, None], -v, v)
+        if v.min(initial=0) < -128 or v.max(initial=0) > 127:
+            raise ValueError("Q3_K group not representable as int8")
+        g0   = 8*b0
+        dd   = np.repeat(d, 8)
+        scales[g0:g0 + len(v)] = np.where(neg, -dd, dd)
+        values[g0:g0 + len(v)] = v
+    return scales, values
+
 # Q1_0 (1-bit, PrismML fork) -----------------------------------------------------------------------
 # Block of 128 weights = 2B fp16 scale d + 16B of bits (element j: bit j%8 of byte j//8).
 # Dequant: w = bit ? +d : -d  (1.125 bits/weight).
@@ -271,7 +383,10 @@ DEQUANT = {
     0           : f32_dequant,
     1           : f16_dequant,
     8           : q8_0_dequant,
+    GGML_Q2_K   : q2_k_dequant,
+    GGML_Q3_K   : q3_k_dequant,
     GGML_BF16   : bf16_dequant,
+    GGML_TQ1_0  : tq1_0_dequant,
     GGML_Q1_0   : q1_0_dequant,
     GGML_Q2_0   : q2_0_dequant, # g128 only: load_gguf_f32 checks q2_0_group() first.
     GGML_PQ2_0  : q2_0_dequant,

@@ -84,9 +84,18 @@ MODELS = {
     # ", in a small town nestled between rolling hills and a gentle" (PrismML's llama.cpp fork,
     # CUDA, greedy; "The capital of France is" ends after " Paris.").
     "27b2p5": ("27b-2.5", "12162 5028 264 854", "11 303 264 2526 6092 85624 1881 19484",       8,  3000),
+    # LoyalAI/loyal-6gb (ternary Qwen3.8 27B): " Paris.\nThe capital of France is" (llama.cpp with the
+    # repository's explicit-post patch, CPU, greedy).
+    "loyal" : ("loyal-6gb", "760 6511 314 9338 369", "11751 13 198 760 6511 314 9338 369",      8,  3000),
     "2b"  : ("2b",   "760 6511 314 9338 369", "11751 13 198 760 6511 314 9338 369",            64,  1200), # " Paris.\nThe capital of France is" (Ternary-Bonsai-2-2B, model/golden.py, greedy)
     "4b"  : ("4b",   "760 6511 314 9338 369", "11751 13 198 760 6511 314 279 3516 4042",       32,  1800), # " Paris.\nThe capital of the United States is" (Ternary-Bonsai-2-4B, model/golden.py, greedy)
 }
+
+# The image names of the models (cli.image_stem's), and the 27B-sized ones (8 GB of memory, the
+# hybrid units).
+IMAGE_STEM = {"1p7b": "bonsai-1p7b", "8b": "bonsai-8b", "27b": "bonsai-27b", "2b": "bonsai2-2b", "4b": "bonsai2-4b",
+              "27b2p5": "bonsai2p5-27b", "loyal": "loyal-27b"}
+MODELS_27B = ("27b", "27b2p5", "loyal")
 
 # Boards: the LiteX platform name of each board's bitstream (build/<name>/gateware/<platform>.bit).
 PLATFORMS = {
@@ -297,10 +306,10 @@ def build_firmware(remote, out):
 
 def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, approval=None,
     serializer_baseline="v8", bench=None):
-    if board == "ypcb" and model == "27b":
-        raise DeployError("the 27B does not fit the YPCB-00338's 4 GB DDR3 (nor its units)")
+    if board == "ypcb" and model in MODELS_27B:
+        raise DeployError("the 27Bs do not fit the YPCB-00338's 4 GB DDR3 (nor its units)")
     if board == "fk33" and model in ("2b", "4b", "27b"):
-        raise DeployError("the FK33 runs the Ternary-Bonsai-2.5 27B on its --hybrid build (--model 27b2p5), "
+        raise DeployError("the FK33 runs the Ternary-Bonsai-2.5 27B and Loyal 27B on its --hybrid build (--model 27b2p5 / loyal), "
             "the 1.7B and 8B on the default one")
     tok, prompt, want, bench_n, timeout = MODELS[model]
     bench_n  = bench_n if bench is None else bench
@@ -316,7 +325,7 @@ def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, app
     drv      = os.path.join(out, "driver", "kernel")
     sudo     = remote.sudo()
     board_py = f"{sudo} python3 -m software.host.board"
-    stem = f"bonsai2-{model}" if model in ("2b", "4b") else f"bonsai-{model}" # cli.image_stem's names.
+    stem = IMAGE_STEM[model]
     if board == "xcu1525":
         image = f"{stem}-n16.img" if model == "1p7b" else f"{stem}-n16-xcu1525.img"
     elif board == "ypcb":
@@ -327,18 +336,16 @@ def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, app
         image = f"{stem}-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '8')}{msuffix}-ypcb.img"
         if model in ("2b", "4b") and soc_constant(soc_h, "TRIXIUM_DNSTREAM_LANES") is None:
             raise DeployError(f"{name} has no hybrid-model units (build trixium_ypcb.py --hybrid)")
-    elif board == "fk33" and model == "27b2p5":
+    elif board == "fk33" and model in ("27b2p5", "loyal"):
         # trixium_fk33.py --hybrid: 5-trit codes, no int16 embedding table (trixium convert
         # --board fk33-hybrid).
         if soc_constant(soc_h, "TRIXIUM_DNSTREAM_LANES") is None:
             raise DeployError(f"{name} has no hybrid-model units (build trixium_fk33.py --hybrid)")
-        image = f"bonsai2p5-27b-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '16')}-fk33.img"
-    elif model == "27b2p5":
-        raise DeployError("27b2p5: the FK33's --hybrid build only (the XCU1525 image is not converted yet)")
+        image = f"{stem}-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '16')}-fk33.img"
     else:
         if board == "fk33" and soc_constant(soc_h, "TRIXIUM_DNSTREAM_LANES") is not None:
-            raise DeployError(f"{name} is the --hybrid build: --model 27b2p5")
-        image = f"bonsai-{model}-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '16')}.img"
+            raise DeployError(f"{name} is the --hybrid build: --model 27b2p5 or loyal")
+        image = f"{stem}-n{soc_constant(soc_h, 'TRIXIUM_N_CHANNELS', '16')}.img"
     image = os.path.join(REPO, "models", "bons", image)
     print(f"deploy {os.path.relpath(out, REPO)} -> {board} at {conf['target']}:{conf['dir']}, "
           f"model {model} ({os.path.relpath(image, REPO)})")
@@ -426,7 +433,7 @@ def deploy(build, board, model, reconfigure=True, boot=False, dry_run=False, app
         # trixium_chat's tokenizer is the firmware's (software/lib, ../lib from user/).
         remote.scp([os.path.join("software", "lib", f) for f in ["trixium_tok.c", "trixium_tok.h"]], "lib/")
         # The tokenizers (the C chat tool wants the .bin, the Python client the .json).
-        for m in ["1.7b", "8b", "27b", "27b-2.5", "2b", "4b"]:
+        for m in ["1.7b", "8b", "27b", "27b-2.5", "loyal-6gb", "2b", "4b"]:
             if os.path.exists(os.path.join(REPO, "models", m, "tokenizer.bin")):
                 remote.ssh(f"mkdir -p models/{m}")
                 remote.scp([os.path.join("models", m, f) for f in ["tokenizer.bin", "tokenizer.json"]], f"models/{m}/")
@@ -588,7 +595,7 @@ def deploy_xcu1525_standalone(build, model, reconfigure=True, dry_run=False, ben
     name    = os.path.basename(out)
     bit     = os.path.join(out, "gateware", f"{PLATFORMS['xcu1525-standalone']}.bit")
     report  = os.path.join(out, "gateware", f"{PLATFORMS['xcu1525-standalone']}_timing.rpt")
-    stem    = f"bonsai2-{model}" if model in ("2b", "4b") else f"bonsai-{model}"
+    stem    = IMAGE_STEM[model]
     image   = os.path.join(REPO, "models", "bons", f"{stem}-n16.img" if model == "1p7b" else f"{stem}-n16-xcu1525.img")
     tokenizer = os.path.join(REPO, "models", tok, "tokenizer.bin")
     print(f"deploy {os.path.relpath(out, REPO)} -> xcu1525 standalone (tty {tty}, {ip}{' via ' + iface if iface else ''}), "

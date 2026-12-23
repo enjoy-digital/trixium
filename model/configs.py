@@ -6,7 +6,7 @@
 
 """Model configurations (Qwen3-family geometry used by the Ternary-Bonsai models)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 # Model Config -------------------------------------------------------------------------------------
 
@@ -46,6 +46,11 @@ class ModelConfig:
     # H_s to the activation before the matvec; token_embd is stored with the inverse.
     hadamard_block : int   = 0            # 0 = no rotation (the 1.7B/8B files).
     hadamard_signs : dict  = None         # {input width: tuple of ±1}, from the GGUF.
+    # The Loyal models' variant of the basis: the signs multiply after the transform
+    # (x' = s * (H x), W' = W·H·diag(s)), the LM head and the token embedding stay plain.
+    hadamard_post  : bool  = False
+    head_rotated   : bool  = True
+    emb_rotated    : bool  = True
 
     def layer_type(self, l):
         return self.layer_types[l] if self.layer_types else "attn"
@@ -233,6 +238,11 @@ BONSAI2_TINY_512 = ModelConfig(
     hadamard_signs = None,
 )
 
+# loyal-tiny-hybrid-1k: bonsai-tiny-hybrid-1k with the Loyal 27B's traits - the signs after the
+# transform, a plain Q8 LM head (Q3_K in the GGUF) and a plain Q2_K token embedding.
+LOYAL_TINY_HYBRID_1K = replace(BONSAI_TINY_HYBRID_1K, name="loyal-tiny-hybrid-1k",
+    hadamard_post=True, head_rotated=False, emb_rotated=False)
+
 # Shape-true slices: random weights at the real models' widths and head counts, a few layers and
 # a truncated vocabulary, for the board-timing simulation (trixium_sim.py --board-timing): the
 # per-layer cycles are the board's, the full model is extrapolated from them (doc/simulation.md).
@@ -297,5 +307,5 @@ SLICE_OF = {
 }
 
 CONFIGS = {c.name: c for c in (BONSAI_TINY, BONSAI_1P7B, BONSAI_8B, BONSAI_TINY_HYBRID,
-                               BONSAI_TINY_HYBRID_1K, BONSAI2_TINY, BONSAI2_TINY_512, BONSAI_27B_SLICE, BONSAI_8B_SLICE,
+                               BONSAI_TINY_HYBRID_1K, LOYAL_TINY_HYBRID_1K, BONSAI2_TINY, BONSAI2_TINY_512, BONSAI_27B_SLICE, BONSAI_8B_SLICE,
                                BONSAI_1P7B_SLICE)}
